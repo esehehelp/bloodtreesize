@@ -1,0 +1,89 @@
+namespace canopy
+
+// A completed directory contributes its direct files once. Parent slots are
+// stable until the first final page is sorted. No second aggregation pass.
+priv fn propagate(mut tree: Vec<Directory>, id: u64) {
+    let delta = tree[id].totals
+    let current = id
+    while current > 0 {
+        let parent = tree[current].parent
+        let slot = tree[current].slot
+        let child = tree[current].totals
+        tree[parent].rows[slot].size = child.size
+        tree[parent].rows[slot].allocated = child.allocated
+        accumulate(mut tree[parent].totals, delta)
+        current = parent
+    }
+}
+
+@derive(std.Json)
+priv struct Preview { id: u64, count: u64, items: Vec<Item> }
+
+@derive(std.Json)
+priv struct Issue { path: str, code: u32 }
+
+priv struct Watch { ids: Vec<u64>, line: std.bytes.Bytes }
+
+priv fn parse_watch(text: str, mut ids: Vec<u64>) {
+    if !text.starts_with("w ") { return }
+    ids.clear()
+    let fields = text.trim().split(" ")
+    for i in 1..fields.len() {
+        let id = std.num.parse_u64(fields[i]) ?? 0u64
+        if id != 0 && !ids.contains(id) { ids.push(id) }
+        if ids.len() == 32 { break }
+    }
+}
+
+// A redirected Win32 pipe only. A console or an empty pipe must never stall
+// the scan. Preserve an incomplete final line across the ready transition.
+priv fn read_watch(mut watch: Watch) needs { Win, std.sys.Stdio } fails { std.sys.IoError } {
+    let available = 0u32
+    if Win.peek(Win.stdin_handle(-10), .None, 0, .None, mut available, .None) == 0 || available == 0 { return }
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf)?
+    for byte in buf.view_of() {
+        if byte == 10 {
+            let text = watch.line.to_str() ?? ""
+            watch.line.clear()
+            parse_watch(text, mut watch.ids)
+        } else if watch.line.len() < 1024 { watch.line.push_byte(byte) }
+    }
+}
+
+// Follow a few heavy branches automatically. Explicit user expansions take
+// priority. The bounded preview never sorts the live tree in place.
+priv fn preview(tree: Vec<Directory>, watched: Vec<u64>) -> Vec<Preview> {
+    let wanted: Vec<u64> = [0u64]
+    for id in watched {
+        if id < tree.len() && !wanted.contains(id) { wanted.push(id) }
+    }
+    let frames: Vec<Preview> = []
+    let pos = 0u64
+    while pos < wanted.len() {
+        let id = wanted[pos]
+        pos += 1
+        if !tree[id].listed { continue }
+        let count = tree[id].rows.len()
+        let limit = if id == 0 { 256u64 } else { 64u64 }
+        let items: Vec<Item> = []
+        let heaviest = 0u64
+        let target = 0u64
+        for i in 0..std.num.min(limit, count) {
+            let row = tree[id].rows[i]
+            let child = row.child.to_u64()
+            if child == 0 {
+                items.push(item(tree[id], row, Totals {}, 0))
+            } else {
+                items.push(item(tree[id], row, tree[child].totals, tree[child].error))
+                if tree[child].listed && row.allocated >= heaviest && !wanted.contains(child) {
+                    heaviest = row.allocated
+                    target = child
+                }
+            }
+        }
+        frames.push(Preview { id, count, items })
+        if target != 0 && wanted.len() < 6 { wanted.push(target) }
+    }
+    frames
+}

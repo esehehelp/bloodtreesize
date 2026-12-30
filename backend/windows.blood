@@ -1,0 +1,252 @@
+namespace canopy
+
+// Win64 HANDLE is pointer-sized. @ptr passes only the buffer address, not its length.
+@derive(Copy)
+@repr(C)
+priv struct IoStatus { status: u64, bytes: u64 }
+
+priv shareable extern service Win {
+    fn query_volume(handle: u64, mut result: IoStatus, @ptr mut data: [u64], length: u32, info: u32) -> u32 = "NtQueryVolumeInformationFile"
+    fn stdin_handle(which: i32) -> Option<std.ffi.Ptr<u8>> = "GetStdHandle"
+    fn peek(handle: Option<std.ffi.Ptr<u8>>, buf: Option<std.ffi.Ptr<u8>>, length: u32, read: Option<std.ffi.Ptr<u8>>, mut available: u32, remaining: Option<std.ffi.Ptr<u8>>) -> i32 = "PeekNamedPipe"
+    fn disk_bytes(@ptr path: [u16], mut high: u32) -> u32 = "GetCompressedFileSizeW"
+    fn filesystem(@ptr root: [u16], label: u64, capacity: u32, serial: u64, component: u64, flags: u64, @ptr mut name: [u16], length: u32) -> i32 = "GetVolumeInformationW"
+    fn read_dir(handle: u64, event: u64, apc: u64, context: u64, mut result: IoStatus, @ptr mut data: [u16], bytes: u32, info: u32, single: u8, pattern: u64, restart: u8) -> u32 = "NtQueryDirectoryFile"
+    fn drives() -> u32 = "GetLogicalDrives"
+    fn kind(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn space(@ptr root: [u16], mut available: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn open(@ptr path: [u16], access: u32, sharing: u32, security: Option<std.ffi.Ptr<u8>>, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn query(handle: u64, info: u32, @ptr mut data: [u16], bytes: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn error() -> u32 = "GetLastError"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn first(@ptr path: [u16], level: u32, mut data: std.sys.WinFindDataW, search: u32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn next(handle: u64, mut data: std.sys.WinFindDataW) -> i32 = "FindNextFileW"
+    fn end(handle: u64) -> i32 = "FindClose"
+}
+
+@derive(std.Json)
+priv struct Volume { letter: str, kind: u32, total: u64, free: u64, ready: bool }
+
+priv fn volume(letter: str) -> Volume needs { Win } {
+    let path = std.utf16.utf8_to_utf16("$letter:\\")
+    path.push(0)
+    let kind = Win.kind(path)
+    let available = 0u64
+    let total = 0u64
+    let free = 0u64
+    let ready = Win.space(path, mut available, mut total, mut free) != 0
+    Volume { letter: letter.clone(), kind, total, free, ready }
+}
+
+priv fn volumes() -> Vec<Volume> needs { Win } {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let mask = Win.drives()
+    let out: Vec<Volume> = []
+    for i in 0..26u64 {
+        if (mask & (1u32 << i.to_u32())) != 0 {
+            out.push(volume(letters[i..i + 1].clone()))
+        }
+    }
+    out
+}
+
+priv fn is_ntfs(letter: str) -> bool needs { Win } {
+    let path = std.utf16.utf8_to_utf16("$letter:\\")
+    path.push(0)
+    let name = [0u16; 32]
+    if Win.filesystem(path, 0, 0, 0, 0, 0, mut name, 32) == 0 { return false }
+    name[0] == 78 && name[1] == 84 && name[2] == 70 && name[3] == 83 && name[4] == 0
+}
+
+priv fn word64(data: [u16], at: u64) -> u64 {
+    word32(data, at).to_u64() | (word32(data, at + 2).to_u64() << 32)
+}
+
+priv fn word32(buf16: [u16], at: u64) -> u32 {
+    buf16[at].to_u32() | (buf16[at + 1].to_u32() << 16)
+}
+
+// FILE_FULL_DIR_INFO, little endian. Offsets in the ABI are bytes; slice indices
+// below are UTF-16 units. NextEntryOffset == 0 terminates each successful batch.
+priv fn unpack(mut dir: Directory, data: [u16], ids: bool) -> bool {
+    // NT FILE_ID_FULL_DIR_INFORMATION adds padding and FileId (offset 72).
+    let header = if ids { 40u64 } else { 34u64 }
+    let at = 0u64
+    while at + header <= data.len() {
+        let next = word32(data, at).to_u64()
+        let bytes = word32(data, at + 30).to_u64()
+        let end = at + header + bytes / 2
+        if bytes == 0 || bytes > 510 || bytes % 2 != 0 || end > data.len() { return false }
+        if next != 0 && (next % 8 != 0 || next < 2 * header + bytes || at + next / 2 + header > data.len()) { return false }
+        let key = if ids { word64(data, at + 36) } else { 0u64 }
+        record(mut dir, data[at + header..end], word32(data, at + 28), word64(data, at + 20),
+            word64(data, at + 24), word64(data, at + 12), key)
+        if next == 0 { return true }
+        at += next / 2
+    }
+    false
+}
+
+// A few network/filesystem providers do not support FileFullDirectoryInfo.
+// Only retry before the first batch so a partial listing is never counted twice.
+priv fn find_files(mut dir: Directory, path: Vec<u16>) needs { Win } {
+    let pattern = path.slice(0, path.len() - 1)
+    if pattern[pattern.len() - 1] != 92 { pattern.push(92) }
+    pattern.push(42)
+    pattern.push(0)
+    let row = std.sys.WinFindDataW {
+        attrs: 0, creation_lo: 0, creation_hi: 0, access_lo: 0, access_hi: 0,
+        write_lo: 0, write_hi: 0, size_hi: 0, size_lo: 0, reserved0: 0, reserved1: 0,
+        file_name: [0u16; 260], alt_file_name: [0u16; 14]
+    }
+    // Prefer FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH; some redirectors
+    // support only FindExInfoStandard without extra flags.
+    let handle = Win.first(pattern, 1, mut row, 0, 0, 2)
+    if handle == std.u64.MAX {
+        let err = Win.error()
+        if err == 50 || err == 87 {
+            handle = Win.first(pattern, 0, mut row, 0, 0, 0)
+            if handle == std.u64.MAX { err = Win.error() }
+        }
+        if handle == std.u64.MAX {
+            if err != 2 && err != 18 { dir.error = err }
+            return
+        }
+    }
+    dir.estimated = true
+    defer { let _ = Win.end(handle) }
+    loop {
+        let n = 0u64
+        while n < 260 && row.file_name[n] != 0 { n += 1 }
+        let size = (row.size_hi.to_u64() << 32) | row.size_lo.to_u64()
+        let time = (row.write_hi.to_u64() << 32) | row.write_lo.to_u64()
+        record(mut dir, row.file_name[0..n], row.attrs, size, size, time, 0)
+        if Win.next(handle, mut row) == 0 {
+            let err = Win.error()
+            if err != 18 { dir.error = err }
+            break
+        }
+    }
+}
+
+// NTFS: names, allocation and file identities in one read, no short names
+// or per-file handles. Only fall back before a successful read.
+priv fn read_ids(mut dir: Directory, handle: u64, mut buffer: [u16], bytes: u32) -> bool needs { Win } {
+    let result = IoStatus { status: 0, bytes: 0 }
+    let first = true
+    loop {
+        let status = Win.read_dir(handle, 0, 0, 0, mut result, mut buffer, bytes, 38, 0, 0, 0)
+        if status == 0x80000006 { return true }
+        if status != 0 {
+            if first { return false }
+            dir.error = status
+            return true
+        }
+        if result.bytes > bytes.to_u64() || !unpack(mut dir, buffer[0..result.bytes / 2], true) {
+            dir.error = 13
+            return true
+        }
+        first = false
+    }
+}
+
+priv fn enumerate(mut dir: Directory, path: Vec<u16>, mut buffer: [u16], ids: bool) needs { Win } {
+    if path.len() > 32767 { dir.error = 206; return }
+    // FILE_LIST_DIRECTORY, share read/write/delete, OPEN_EXISTING,
+    // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+    let handle = Win.open(path, 1, 7, .None, 3, 0x02200000, 0)
+    if handle == std.u64.MAX {
+        dir.error = Win.error()
+        return
+    }
+    defer { let _ = Win.close(handle) }
+    let first = true
+    let bytes = (buffer.len() * 2).to_u32()
+    if ids && read_ids(mut dir, handle, mut buffer, bytes) { return }
+    if ids { dir.no_ids = true }
+    loop {
+        if Win.query(handle, 14, mut buffer, bytes) == 0 {
+            let err = Win.error()
+            if err == 18 { return }
+            if first && (err == 1 || err == 50 || err == 87 || err == 120 || err == 124) {
+                find_files(mut dir, path)
+            } else { dir.error = err }
+            return
+        }
+        first = false
+        if !unpack(mut dir, buffer, false) { dir.error = 13; return }
+    }
+}
+
+// A reparse point is not necessarily a junction. Inspect its tag without
+// opening the target. Never follow a name surrogate or an unknown provider.
+priv fn cloud_tag(tag: u32) -> bool {
+    (tag & 0xffff0fffu32) == 0x9000001a || tag == 0x80000021
+}
+
+priv fn local_cloud(path: Vec<u16>) -> bool needs { Win } {
+    let handle = Win.open(path, 0, 7, .None, 3, 0x02300000, 0)
+    if handle == std.u64.MAX { return false }
+    defer { let _ = Win.close(handle) }
+    let data = [0u16; 4]
+    if Win.query(handle, 9, mut data, 8) == 0 { return false }
+    let attrs = word32(data, 0)
+    (attrs & 0x00441000) == 0 && (attrs & DIRECTORY) != 0 && cloud_tag(word32(data, 2))
+}
+
+// Work only on exceptional entries. Do not probe sparse/cloud file contents,
+// round all files up to clusters, or substitute EOF for a resident zero.
+priv fn check_exceptions(mut dir: Directory, base: Vec<u16>) needs { Win } {
+    if !dir.needs_probe { return }
+    for i in 0..dir.rows.len() {
+        let row = dir.rows[i]
+        if !row.probe { continue }
+        let path = child_path(base, dir, row)
+        if path.len() > 32767 { continue }
+        if row.folder {
+            if local_cloud(path) {
+                dir.rows[i].link = false
+                dir.links -= 1
+                dir.cloud += 1
+            }
+        } else {
+            let high = 0u32
+            let low = Win.disk_bytes(path, mut high)
+            if low == std.u32.MAX { continue }
+            let size = (high.to_u64() << 32) | low.to_u64()
+            dir.rows[i].allocated = size
+            dir.totals.allocated += size
+            dir.recovered += size
+        }
+    }
+}
+
+// FileFsFullSizeInformationEx (Win10 1809+). Never infer reserves from a
+// difference or subtract the volume storage reserve twice. Some providers
+// return only partial figures: require a complete accounting identity.
+priv fn apply_space(data: [u64], mut stats: Progress) {
+    let sectors = data[11] & 0xffffffffu64
+    let unit = sectors * (data[11] >> 32)
+    let total = data[0]
+    if unit == 0 || total == 0 || total > std.u64.MAX / unit || data[1] > total { return }
+    let occupied = total - data[1]
+    if data[6] > occupied || data[7] > occupied - data[6] || data[2] != occupied - data[6] - data[7] { return }
+    stats.total = total * unit
+    stats.free = data[1] * unit
+    stats.pool = data[2] * unit
+    stats.reserved = data[7] * unit
+    stats.spaceInfo = true
+}
+
+priv fn read_space(letter: str, mut stats: Progress) needs { Win } {
+    let path = std.utf16.utf8_to_utf16("$letter:\\")
+    path.push(0)
+    let h = Win.open(path, 0, 7, .None, 3, 0x02000000, 0)
+    if h == std.u64.MAX { return }
+    defer { let _ = Win.close(h) }
+    let status = IoStatus { status: 0, bytes: 0 }
+    let data = [0u64; 12]
+    if Win.query_volume(h, mut status, mut data, 96, 14) == 0 && status.bytes == 96 {
+        apply_space(data, mut stats)
+    }
+}

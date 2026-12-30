@@ -1,0 +1,12 @@
+.reference/
+node_modules/
+dist/
+release/
+*.obj
+*.pdb
+*.exe
+*.log
+
+# Local project and task definitions
+/*_project.toml
+/*_task.toml

@@ -1,0 +1,13 @@
+Package {
+    name: "canopy"
+    entry: "canopy.main"
+    toolchain: "0.0.28"
+    ffi: Ffi {
+        symbols: [
+            "PeekNamedPipe", "GetStdHandle", "GetCompressedFileSizeW", "NtQueryVolumeInformationFile", "NtQueryDirectoryFile", "GetVolumeInformationW", "GetLogicalDrives", "GetDriveTypeW", "GetDiskFreeSpaceExW",
+            "CreateFileW", "GetFileInformationByHandleEx", "GetLastError", "CloseHandle",
+            "FindFirstFileExW", "FindNextFileW", "FindClose"
+        ]
+        windows: Link { libs: ["kernel32", "ntdll"] }
+    }
+}

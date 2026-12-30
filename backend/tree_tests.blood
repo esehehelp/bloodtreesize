@@ -1,0 +1,143 @@
+namespace canopy
+
+test "FileFullDirectoryInfo follows byte offsets and preserves sizes above 4 GiB" {
+    let data = [0u16; 72]
+    data[0] = 72
+    data[20] = 2
+    data[22] = 1
+    data[30] = 4
+    data[34] = 0x30c6
+    data[35] = 0x30b9
+    data[36 + 28] = 16
+    data[36 + 30] = 2
+    data[36 + 34] = 97
+    let dir = empty_dir()
+    assert unpack(mut dir, data, false)
+    assert dir.rows.len() == 2
+    assert dir.totals.files == 1
+    assert dir.totals.size == 4294967298
+    assert dir.rows[1].folder
+    let tree: Vec<Directory> = []
+    tree.push(move dir)
+    assert page(mut tree, 0, 0, 0).items[0].name == "テス"
+}
+
+test "malformed record lengths and overlapping offsets stop the batch" {
+    let data = [0u16; 36]
+    let dir = empty_dir()
+    data[30] = 5
+    assert !unpack(mut dir, data, false)
+    data[30] = 8
+    assert !unpack(mut dir, data, false)
+    data[30] = 2
+    data[0] = 8
+    assert !unpack(mut dir, data, false)
+}
+
+test "skip dot entries and reparse traversal, aggregate then sort, including empty folders" {
+    let root = empty_dir()
+    record(mut root, [46u16], DIRECTORY, 0, 0, 0, 0)
+    record(mut root, [46u16, 46u16], DIRECTORY, 0, 0, 0, 0)
+    record(mut root, [65u16], 0, 3, 3, 0, 0)
+    record(mut root, [66u16], DIRECTORY | REPARSE, 0, 0, 0, 0)
+    record(mut root, [67u16], DIRECTORY, 0, 0, 0, 0)
+    let tree: Vec<Directory> = []
+    tree.push(empty_dir())
+    let pending: Vec<Job> = []
+    let base = std.utf16.utf8_to_utf16("\\\\?\\D:\\")
+    base.push(0)
+    schedule_children(mut root, 0, base, mut pending, mut tree)
+    assert root.links == 1
+    assert root.rows.len() == 3
+    assert pending.len() == 1
+    assert pending[0].path.len() == 9
+    tree[0] = move root
+    record(mut tree[1], [68u16], 0, 6, 6, 0, 0)
+    propagate(mut tree, 1)
+    let first = page(mut tree, 0, 0, 0)
+    assert first.size == 9 && first.files == 2
+    assert first.items[0].name == "C" && first.items[0].size == 6
+    assert first.items[0].child == 1
+    assert first.items[2].link && first.items[2].child == 0
+    assert page(mut tree, 0, 3, 0).items.is_empty()
+}
+
+test "lazy sorting and page boundaries" {
+    let tree: Vec<Directory> = []
+    tree.push(empty_dir())
+    for i in 0..257u64 { record(mut tree[0], [65u16], 0, i, i, 0, 0) }
+    let first = page(mut tree, 0, 0, 0)
+    let last = page(mut tree, 0, 256, 0)
+    assert first.items.len() == 256 && first.items[0].size == 256
+    assert last.items.len() == 1 && last.items[0].size == 0
+}
+
+test "sparse allocation and NTFS identities: don't double-charge links" {
+    let data = [0u16; 44]
+    data[22] = 256
+    data[24] = 4096
+    data[30] = 2
+    data[36] = 42
+    data[40] = 70
+    let dir = empty_dir()
+    assert unpack(mut dir, data, true)
+    record(mut dir, [71u16], 0, 1099511627776, 4096, 0, 42)
+    record(mut dir, [72u16], 0, 8192, 8192, 0, 43)
+    let seen: Set<u64> = Set.new()
+    assert unique_bytes(mut dir, mut seen) == 1
+    assert dir.totals.allocated == 12288
+    assert dir.totals.size == 2199023263744
+    let tree: Vec<Directory> = []
+    tree.push(move dir)
+    let disk = page(mut tree, 0, 0, 0)
+    assert disk.items[0].name == "H" && disk.items[2].duplicate
+    let logical = page(mut tree, 0, 0, 1)
+    assert logical.items[0].size == 1099511627776
+}
+
+test "live contributions propagate once and shell slots survive sorting" {
+    let root = empty_dir()
+    record(mut root, [65u16], 0, 900, 1, 0, 0)
+    record(mut root, [66u16], DIRECTORY, 0, 0, 0, 0)
+    let tree: Vec<Directory> = []
+    tree.push(empty_dir())
+    let pending: Vec<Job> = []
+    let base = std.utf16.utf8_to_utf16("D:\\")
+    base.push(0)
+    schedule_children(mut root, 0, base, mut pending, mut tree)
+    root.listed = true
+    tree[0] = move root
+    tree[1].listed = true
+    record(mut tree[1], [67u16], 0, 20, 20, 0, 0)
+    propagate(mut tree, 1)
+    let watched: Vec<u64> = [1u64]
+    let frames = preview(tree, watched)
+    assert frames.len() == 2 && frames[1].items[0].name == "C"
+    assert tree[0].totals.allocated == 21
+    let _ = page(mut tree, 0, 0, 0)
+    let _ = page(mut tree, 1, 0, 0)
+    assert resolve("D", tree, ["s","1","0","0","2"]) == "rD:\\B\\C"
+    let _ = page(mut tree, 0, 0, 1)
+    assert resolve("D", tree, ["s","1","0","0","0"]) == "mD:\\B\\C"
+    assert resolve("D", tree, ["s","0","0","0","0"]) == ""
+    assert cloud_tag(0x9000301a) && !cloud_tag(0xa0000003) && !cloud_tag(0xa000000c)
+}
+
+test "a storage reserve is contained in reserved space, not extra file usage" {
+    let data = [0u64; 12]
+    data[0] = 1000
+    data[1] = 100
+    data[2] = 10
+    data[6] = 800
+    data[7] = 90
+    data[8] = 70
+    data[11] = (512u64 << 32) | 8u64
+    let stats = Progress { event: "ready", ntfs: true, workers: 1, preview: [], issues: [] }
+    apply_space(data, mut stats)
+    assert stats.spaceInfo
+    assert stats.total - stats.free - stats.pool - stats.reserved == 800 * 4096
+    stats.spaceInfo = false
+    data[7] = 200
+    apply_space(data, mut stats)
+    assert !stats.spaceInfo
+}

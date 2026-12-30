@@ -1,0 +1,211 @@
+namespace canopy
+
+priv const DIRECTORY: u32 = 0x10
+priv const REPARSE: u32 = 0x400
+
+@derive(Copy)
+priv struct Entry {
+    size: u64, allocated: u64, modified: u64, key: u64,
+    start: u32, child: u32 = 0, length: u16, folder: bool, link: bool, probe: bool, duplicate: bool = false
+}
+
+@derive(Copy)
+priv struct Totals { size: u64 = 0, allocated: u64 = 0, files: u64 = 0, dirs: u64 = 0, errors: u64 = 0, estimates: u64 = 0 }
+
+priv fn accumulate(mut dst: Totals, src: Totals) {
+    dst.size += src.size
+    dst.allocated += src.allocated
+    dst.files += src.files
+    dst.dirs += src.dirs + 1
+    dst.errors += src.errors
+    dst.estimates += src.estimates
+}
+
+priv struct Directory {
+    parent: u64 = 0, slot: u64 = 0, listed: bool = false,
+    names: Vec<u16>, rows: Vec<Entry>, totals: Totals,
+    links: u64 = 0, error: u32 = 0, order: u64 = 99,
+    estimated: bool = false, no_ids: bool = false, needs_probe: bool = false,
+    cloud: u64 = 0, recovered: u64 = 0
+}
+
+priv fn empty_dir() -> Directory { Directory { names: [], rows: [], totals: Totals {} } }
+
+priv fn append_units(mut dst: Vec<u16>, src: [u16]) {
+    let at = dst.len()
+    dst.items.reserve(src.len())
+    dst.items.copy_from_slice(at, src, 0, src.len())
+}
+
+// Store UTF-16 once per name; no conversion or full path for ordinary files.
+priv fn record(mut dir: Directory, name: [u16], attrs: u32, size: u64, allocated: u64, modified: u64, key: u64) {
+    if name.len() == 0 || (name[0] == 46 && (name.len() == 1 || (name.len() == 2 && name[1] == 46))) { return }
+    let folder = (attrs & DIRECTORY) != 0
+    let link = (attrs & REPARSE) != 0
+    // Recheck only local, unexpectedly unallocated large files and reparse
+    // directories. Offline/recall placeholders are explicitly left alone.
+    let probe = (attrs & 0x00441000) == 0 && ((folder && link) ||
+        (!folder && !link && size >= 65536 && allocated == 0 && (attrs & 0xa00) == 0))
+    if probe { dir.needs_probe = true }
+    if !folder {
+        dir.totals.files += 1
+        dir.totals.size += size
+        dir.totals.allocated += allocated
+    } else if link { dir.links += 1 }
+    dir.rows.push(Entry {
+        start: dir.names.len().to_u32(), length: name.len().to_u16(), folder, link, key, modified, probe,
+        size: if folder { 0 } else { size }, allocated: if folder { 0 } else { allocated }
+    })
+    append_units(mut dir.names, name)
+}
+
+// One file identity may occur under many names. Count all names for logical
+// size, but charge allocation to just the first name in traversal order.
+priv fn unique_bytes(mut dir: Directory, mut seen: Set<u64>) -> u64 {
+    let duplicates = 0u64
+    for row in mut dir.rows {
+        if row.folder || row.allocated == 0 || row.key == 0 || row.key == std.u64.MAX { continue }
+        if !seen.insert(row.key) {
+            dir.totals.allocated -= row.allocated
+            row.allocated = 0
+            row.duplicate = true
+            duplicates += 1
+        }
+    }
+    duplicates
+}
+
+priv struct Job { id: u64, path: Vec<u16>, listing: Directory }
+priv struct Tile { jobs: Vec<Job>, buffer: Vec<u16>, ids: bool }
+
+// The work-stealing pool reuses these buffers for the lifetime of the scan.
+priv fn read_tiles(_chunk: u64, mut batch: [Tile]) needs { Win } {
+    for tile in mut batch {
+        let buffer = std.mem.take(mut tile.buffer)
+        let ids = tile.ids
+        for job in mut tile.jobs {
+            let listing = empty_dir()
+            enumerate(mut listing, job.path, mut buffer, ids)
+            check_exceptions(mut listing, job.path)
+            job.listing = move listing
+        }
+        tile.buffer = move buffer
+    }
+}
+
+priv fn child_path(base: Vec<u16>, dir: Directory, row: Entry) -> Vec<u16> {
+    let start = row.start.to_u64()
+    let length = row.length.to_u64()
+    let path: Vec<u16> = Vec.with_capacity(base.len() + length + 1)
+    append_units(mut path, base.view_of()[0..base.len() - 1])
+    if path[path.len() - 1] != 92 { path.push(92) }
+    append_units(mut path, dir.names.view_of()[start..start + length])
+    path.push(0)
+    path
+}
+
+priv fn schedule_children(mut dir: Directory, parent: u64, base: Vec<u16>, mut todo: Vec<Job>, mut tree: Vec<Directory>) {
+    for i in 0..dir.rows.len() {
+        let row = dir.rows[i]
+        if !row.folder || row.link { continue }
+        let id = tree.len()
+        let path = child_path(base, dir, row)
+        dir.rows[i].child = id.to_u32()
+        let child = empty_dir()
+        child.parent = parent
+        child.slot = i
+        tree.push(move child)
+        todo.push(Job { id, path, listing: empty_dir() })
+    }
+}
+
+@derive(std.Json)
+priv struct Progress {
+    event: str, files: u64 = 0, dirs: u64 = 0, bytes: u64 = 0, allocated: u64 = 0,
+    errors: u64 = 0, links: u64 = 0, ms: u64 = 0, workers: u64,
+    total: u64 = 0, free: u64 = 0, duplicates: u64 = 0, estimates: u64 = 0,
+    missingIds: u64 = 0, ntfs: bool, preview: Vec<Preview>,
+    reserved: u64 = 0, pool: u64 = 0, spaceInfo: bool = false,
+    denied: u64 = 0, cloud: u64 = 0, recovered: u64 = 0, issues: Vec<Issue>
+}
+
+priv fn send<T: std.Json>(data: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.json.encode(data)
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn scan(letter: str, mut watch: Watch) -> Vec<Directory> needs { Win, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let started = std.perf.now_ns()
+    let path = std.utf16.utf8_to_utf16("\\\\?\\$letter:\\")
+    path.push(0)
+    let tree: Vec<Directory> = []
+    tree.push(empty_dir())
+    let todo: Vec<Job> = []
+    todo.push(Job { id: 0, path, listing: empty_dir() })
+    let ntfs = is_ntfs(letter)
+    let seen: Set<u64> = Set.new()
+    let stats = Progress { event: "progress", workers: std.tasks.Tasks.width(), ntfs, preview: [], issues: [] }
+    let issues: Vec<Issue> = []
+    let last = 0u64
+    let tiles: Vec<Tile> = []
+    let limit = std.num.clamp(stats.workers * 4, 4u64, 128u64)
+    while !todo.is_empty() {
+        let count = std.num.min(todo.len(), limit * 16)
+        let used = std.num.min(count, limit)
+        while tiles.len() < used {
+            tiles.push(Tile { jobs: Vec.with_capacity(16), buffer: Vec.filled<u16>(32768, 0), ids: ntfs })
+        }
+        for i in 0..count { tiles[i % used].jobs.push(todo.items.pop()) }
+        std.tasks.par_for_chunks_mut(mut tiles[0..used], 1, read_tiles)
+        for t in 0..used {
+            while !tiles[t].jobs.is_empty() {
+                let Job { id, path, listing } = tiles[t].jobs.items.pop()
+                listing.parent = tree[id].parent
+                listing.slot = tree[id].slot
+                listing.listed = true
+                stats.cloud += listing.cloud
+                stats.recovered += listing.recovered
+                if ntfs { stats.duplicates += unique_bytes(mut listing, mut seen) }
+                if listing.no_ids { stats.missingIds += 1 }
+                if listing.estimated { listing.totals.estimates = 1; stats.estimates += 1 }
+                if listing.error != 0 {
+                    listing.totals.errors = 1
+                    stats.errors += 1
+                    if listing.error == 5 || listing.error == 0xc0000022 { stats.denied += 1 }
+                    if issues.len() < 128 {
+                        let cut = std.num.min(path.len() - 1, 1028u64)
+                        let location = std.utf16.utf16_to_utf8_lossy(path.view_of()[4..cut])
+                        if cut + 1 < path.len() { location.push("...") }
+                        issues.push(Issue { path: location, code: listing.error })
+                    }
+                }
+                schedule_children(mut listing, id, path, mut todo, mut tree)
+                stats.files += listing.totals.files
+                stats.dirs += 1
+                stats.bytes += listing.totals.size
+                stats.allocated += listing.totals.allocated
+                stats.links += listing.links
+                tree[id] = move listing
+                propagate(mut tree, id)
+            }
+        }
+        stats.ms = (std.perf.now_ns() - started) / 1000000
+        if stats.dirs == 1 || stats.ms >= last + 220 || todo.is_empty() {
+            read_watch(mut watch)?
+            stats.preview = preview(tree, watch.ids)
+            send(stats)?
+            stats.preview.clear()
+            last = stats.ms
+        }
+    }
+    stats.issues = move issues
+    stats.event = "ready"
+    stats.ms = (std.perf.now_ns() - started) / 1000000
+    let drive = volume(letter)
+    stats.total = drive.total
+    stats.free = drive.free
+    read_space(letter, mut stats)
+    send(stats)?
+    tree
+}
