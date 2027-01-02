@@ -1,0 +1,191 @@
+namespace canopy
+
+// The MinGW startup argv can be lossy on hosts whose ANSI code page isn't
+// UTF-8. CommandLineToArgvW owns a single block of argc pointers and their
+// NUL-terminated UTF-16 strings. Copy them before releasing the block.
+priv extern service Arguments {
+    fn command() -> Option<std.ffi.Ptr<u16>> = "GetCommandLineW"
+    fn split(line: std.ffi.Ptr<u16>, mut count: i32) -> Option<std.ffi.Ptr<u64>> = "CommandLineToArgvW"
+    fn release(block: std.ffi.Ptr<u64>) -> Option<std.ffi.Ptr<u64>> = "LocalFree"
+}
+
+priv fn wide_args() -> Vec<str> needs { Arguments, std.Unsafe } fails { CliProblem } {
+    let .Some(line) = Arguments.command() else { fail CliProblem { message: "cannot read command line" } }
+    let count = 0i32
+    let .Some(argv) = Arguments.split(line, mut count) else { fail CliProblem { message: "cannot parse command line" } }
+    defer { let _ = Arguments.release(argv) }
+    let args: Vec<str> = []
+    let units: Vec<u16> = []
+    for i in 1..count.to_u64() {
+        let arg = std.ffi.Ptr.from_raw<u16>(argv.read_at(i))
+        units.clear()
+        loop {
+            let c = arg.read_at(units.len())
+            if c == 0 { break }
+            units.push(c)
+        }
+        let value = std.utf16.utf16_to_utf8_strict(units) catch {
+            std.Malformed { .. } => fail CliProblem { message: "invalid UTF-16 argument" }
+        }
+        args.push(move value)
+    }
+    args
+}
+
+// Public, one-shot interface. The existing `scan` command remains the GUI's
+// bidirectional protocol, including the optional layout fallback.
+priv const HELP: str = """
+BloodTreeSize CLI 0.7.0 (Windows x64)
+canopy drives
+canopy report <drive or folder> [options]
+canopy find <drive or folder> (--prefix|--contains|--exact|--regex) TEXT [options]
+  find searches basenames recursively, ignoring case by default
+  --case-sensitive    distinguish uppercase and lowercase (find only)
+  --fold-width        equate full-width and half-width forms (find only)
+  --top N             global result limit, 0..1000 (default 20; 0 = totals only)
+  --depth N|all       include entries down to this depth (report: 1, find: all)
+  --type all|file|dir kind to include (default all)
+  --sort allocated|logical  size basis, descending (default allocated)
+  --min-bytes N       minimum size on the selected basis (default 0)
+  --issues N          include up to 128 read errors (default 0)
+  --threads N         directory parallelism, 1..64 (default automatic)
+  --layout            try NTFS bulk mode (whole drives only)
+
+Example: canopy report C: --type file --depth all --top 10
+One UTF-8 JSON document on stdout. Sizes are bytes. Filters affect items,
+not recursive totals. Check partial and errors. Exit 1: failed; 2: bad arguments.
+"""
+
+priv struct Options {
+    root: str, report: bool = true, layout: bool = false, threads: u64 = 0,
+    top: u64 = 20, depth: u64 = 1, kind: str = "all", sort: str = "allocated",
+    min_bytes: u64 = 0, issues: u64 = 0, query: Option<NameQuery> = .None
+}
+
+@derive(std.Json)
+priv struct CliProblem { error: str = "usage", message: str, code: u32 = 0 }
+
+priv fn number(flag: str, value: str, low: u64, high: u64) -> u64 fails { CliProblem } {
+    let n = std.num.parse_u64(value) catch {
+        std.Malformed { .. } | std.Overflow {} => fail CliProblem { message: "$flag requires a nonnegative integer" }
+    }
+    if n < low || n > high { fail CliProblem { message: "$flag must be in $low..$high" } }
+    n
+}
+
+priv fn report_options(args: Vec<str>) -> Options fails { CliProblem } {
+    if args.len() < 2 || args[1].is_empty() || args[1].starts_with("-") {
+        fail CliProblem { message: "expected a drive or folder; see canopy --help" }
+    }
+    let find = args[0] == "find"
+    let opt = Options { root: args[1].clone() }
+    if find { opt.depth = std.u64.MAX }
+    let mode = ""
+    let text = ""
+    let sensitive = false
+    let width = false
+    let used: Set<str> = Set.new()
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i].clone()
+        if !used.insert(flag.clone()) { fail CliProblem { message: "duplicate option: $flag" } }
+        i += 1
+        if flag == "--layout" { opt.layout = true; continue }
+        if find && flag == "--case-sensitive" { sensitive = true; continue }
+        if find && flag == "--fold-width" { width = true; continue }
+        if find && (flag == "--prefix" || flag == "--contains" || flag == "--exact" || flag == "--regex") {
+            if i == args.len() || !mode.is_empty() { fail CliProblem { message: "find expects one name pattern" } }
+            mode = flag.clone()
+            text = args[i].clone()
+            i += 1
+            continue
+        }
+        if i == args.len() || args[i].starts_with("--") {
+            fail CliProblem { message: "unknown or incomplete option: $flag" }
+        }
+        let value = args[i]
+        match flag {
+            "--top" => opt.top = number(flag, value, 0, 1000)?,
+            "--depth" => opt.depth = if value == "all" { std.u64.MAX } else { number(flag, value, 1, 32767)? },
+            "--type" => {
+                if value != "all" && value != "file" && value != "dir" { fail CliProblem { message: "--type expects all, file or dir" } }
+                opt.kind = value.clone()
+            },
+            "--sort" => {
+                if value != "allocated" && value != "logical" { fail CliProblem { message: "--sort expects allocated or logical" } }
+                opt.sort = value.clone()
+            },
+            "--issues" => opt.issues = number(flag, value, 0, 128)?,
+            "--threads" => opt.threads = number(flag, value, 1, 64)?,
+            "--min-bytes" => opt.min_bytes = number(flag, value, 0, std.u64.MAX)?,
+            _ => fail CliProblem { message: "unknown option: $flag" }
+        }
+        i += 1
+    }
+    if find {
+        if mode.is_empty() { fail CliProblem { message: "find requires --prefix, --contains, --exact or --regex" } }
+        opt.query = .Some(compile_query(mode, text, sensitive, width)?)
+    }
+    move opt
+}
+
+priv fn drive_letter(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// Resolve relative folders before adding the verbatim Win32 prefix. Reject
+// device paths, UNC paths, drive-relative paths and file/stream targets.
+priv fn report_root(input: str) -> str needs { Win } fails { CliProblem } {
+    let path = input.replace("/", "\\")
+    if path.starts_with("\\\\") || path.contains("*") || path.contains("?") {
+        fail CliProblem { message: "expected a drive letter or a local directory path" }
+    }
+    if path.len() > 0 && drive_letter(path.byte(0)) && (path.len() == 1 || (path.len() == 2 && path.byte(1) == 58)) {
+        let letter = std.text.ascii_upper_str(path[0..1].clone())
+        return "$letter:\\"
+    }
+    if path.contains(":") && (path.len() < 3 || !drive_letter(path.byte(0)) || path.byte(1) != 58 || path.byte(2) != 92 || path[2..path.len()].contains(":")) {
+        fail CliProblem { message: "use a drive root or a fully qualified path after the drive letter" }
+    }
+    let src = std.utf16.utf8_to_utf16(path)
+    src.push(0)
+    let dst = Vec.filled<u16>(32768, 0)
+    let n = Win.absolute(src, 32768, mut dst, .None).to_u64()
+    if n < 3 || n + 6 > dst.len() || dst[1] != 58 || dst[2] != 92 || dst[0] > 127 || !drive_letter(dst[0].to_u8()) {
+        fail CliProblem { message: "cannot resolve a local drive path" }
+    }
+    while n > 3 && dst[n - 1] == 92 { n -= 1 }
+    if dst[0] >= 97 { dst[0] -= 32 }
+    let root = std.utf16.utf16_to_utf8_lossy(dst.view_of()[0..n])
+    if n > 3 {
+        let wide = std.utf16.utf8_to_utf16("\\\\?\\$root")
+        wide.push(0)
+        let attrs = Win.attributes(wide)
+        if attrs == std.u32.MAX {
+            let code = Win.error()
+            fail CliProblem { error: "root", message: "cannot access the requested folder", code }
+        }
+        if (attrs & DIRECTORY) == 0 { fail CliProblem { error: "root", message: "target is not a folder", code: 267 } }
+        if (attrs & REPARSE) != 0 && !local_cloud(wide) {
+            fail CliProblem { error: "root", message: "refusing to scan a reparse point as the root" }
+        }
+    }
+    root
+}
+
+priv fn options(args: Vec<str>) -> Options needs { Win } fails { CliProblem } {
+    if args.len() != 0 && (args[0] == "report" || args[0] == "find") {
+        let opt = report_options(args)?
+        let root = report_root(opt.root)?
+        if opt.layout && root.len() != 3 { fail CliProblem { message: "--layout is only available for whole drives" } }
+        opt.root = move root
+        return opt
+    }
+    let bulk = args.len() > 2 && args[args.len() - 1] == "--layout"
+    let n = if bulk { args.len() - 1 } else { args.len() }
+    if (n != 2 && n != 3) || args[0] != "scan" || args[1].len() != 1 || !"ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(args[1]) {
+        fail CliProblem { message: "expected drives, report or find; see canopy --help" }
+    }
+    let threads = if n == 3 { number("threads", args[2], 1, 64)? } else { 0u64 }
+    Options { root: "${args[1]}:\\", report: false, layout: bulk, threads }
+}

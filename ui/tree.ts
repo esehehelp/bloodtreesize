@@ -78,15 +78,19 @@ export class Tree {
     const zoomId = this.zoom.data.child;
     this.directories.clear();
     this.directories.set(0,this.root);
-    // Ancestors are always assigned smaller IDs. A snapshot may list watched
-    // branches in click order, not ancestry order.
-    for (const part of [...info.preview].sort((a,b)=>a.id-b.id)) {
-      const parent = this.directories.get(part.id);
-      if (!parent) continue;
+    // Bulk enumeration may allocate an ID to a child before its parent.
+    // Follow actual edges, not ID order or watch order, and ignore orphans.
+    const frames = new Map(info.preview.map(frame=>[frame.id,frame]));
+    const queue = [this.root];
+    for (const parent of queue) {
+      const part = frames.get(parent.data.child);
+      if (!part) continue;
+      frames.delete(part.id);
       parent.children = [];
       parent.count = part.count;
       this.attach(parent,part.items,0);
       parent.children.sort((a,b)=>weight(b,this.order)-weight(a,this.order));
+      for (const row of parent.children) if (row.data.child && frames.has(row.data.child)) queue.push(row);
     }
     this.selected = this.directories.get(selectedId) ?? this.root;
     if (file?.parent) this.selected = this.directories.get(file.parent.data.child)?.children?.find(n=>n.data.name===file.data.name) ?? this.root;

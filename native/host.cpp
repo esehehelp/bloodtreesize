@@ -85,13 +85,24 @@ void command(const std::wstring& msg) {
         else SetTimer(window,driveTimer,30000,nullptr);
     } else if (msg == L"stop") {
         stop();
-    } else if (msg.rfind(L"scan ",0)==0 && msg.size()>=8 && msg.size()<24 && msg[5]>=L'A' && msg[5]<=L'Z' &&
-               msg[6]==L' ' && msg.find_first_not_of(L"0123456789",7)==std::wstring::npos) {
+    } else if (msg.rfind(L"scan ",0)==0 || msg.rfind(L"bulk ",0)==0) {
+        // scan|bulk <drive> <session> [parallelism]. Parse digits, never forward raw arguments.
+        if (msg.size()<8 || msg.size()>26 || msg[5]<L'A' || msg[5]>L'Z' || msg[6]!=L' ') return;
+        const auto sep = msg.find(L' ',7);
+        const auto session = msg.substr(7,sep==std::wstring::npos ? sep : sep-7);
+        if (session.empty() || session.find_first_not_of(L"0123456789")!=std::wstring::npos) return;
+        unsigned parallel = 0;
+        if (sep!=std::wstring::npos) {
+            const auto value = msg.substr(sep+1);
+            if (value.empty() || value.size()>2 || value.find_first_not_of(L"0123456789")!=std::wstring::npos) return;
+            for (auto c : value) parallel = parallel*10 + (c-L'0');
+            if (parallel>64) return;
+        }
         stop();
         volume = msg[5];
-        token = msg.substr(7);
+        token = session;
         scanId = ++serial;
-        if (!scanner.start(window,dir+L"canopy.exe",volume,scanId)) failed();
+        if (!scanner.start(window,dir+L"canopy.exe",volume,scanId,parallel,msg[0]==L'b')) failed();
     } else if (scanId && !scanner.send(msg)) failed();
 }
 

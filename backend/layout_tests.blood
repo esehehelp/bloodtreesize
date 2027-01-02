@@ -1,0 +1,160 @@
+namespace canopy
+
+// One QUERY_FILE_LAYOUT_OUTPUT with a V1 file, basic info, one long name,
+// a DOS-only alias, an alternate stream and one V2 unnamed $DATA stream.
+priv fn fixture_batch() -> Vec<u16> {
+    let p = Vec.filled<u16>(160, 0)
+    p[0] = 1
+    p[2] = 16
+    p[4] = 1
+    let f = 8u64
+    p[f] = 1
+    p[f + 8] = 80
+    p[f + 12] = 104
+    p[f + 14] = 168
+    p[f + 16] = 40
+    p[f + 18] = 64
+    p[f + 20 + 8] = 1234
+    let n = f + 52
+    p[n] = 32
+    p[n + 2] = 1
+    p[n + 4] = 42
+    p[n + 8] = 4
+    p[n + 12] = 0x6587
+    p[n + 13] = 0x66f8
+    p[n + 16 + 2] = 2
+    p[n + 16 + 4] = 42
+    p[n + 16 + 8] = 2
+    p[n + 16 + 12] = 65
+    let s = f + 84
+    p[s] = 2
+    p[s + 2] = 72
+    p[s + 8] = 8192
+    p[s + 12] = 111
+    p[s + 18] = 128
+    p[s + 22] = 2
+    p[s + 24] = 65
+    let d = s + 36
+    p[d] = 2
+    p[d + 8] = 4096
+    p[d + 12] = 9
+    p[d + 14] = 1
+    p[d + 18] = 128
+    p[d + 22] = 14
+    let stream = std.utf16.utf8_to_utf16("::$$DATA")
+    for i in 0..stream.len() { p[d + 24 + i] = stream[i] }
+    p
+}
+
+test "layout parses unnamed stream, ignores alternate data and DOS name, connects late parents" {
+    let ix = layout_new(5)
+    let batch = fixture_batch()
+    assert layout_batch(mut ix, batch)
+    assert !complete_layout(ix)
+    assert ix.tree.dirs[0].totals.files == 0
+    let folder = Metadata { frn: 42, attrs: DIRECTORY, modified: 0 }
+    assert attach_name(mut ix, folder, 83, [66u16], false)
+    let top = Metadata { frn: 83, attrs: DIRECTORY, modified: 0 }
+    assert attach_name(mut ix, top, 5, [65u16], false)
+    assert complete_layout(ix)
+    finalize_layout_tree(mut ix.tree)
+    assert ix.tree.dirs[0].totals.dirs == 2 && ix.tree.dirs[0].totals.files == 1
+    assert ix.tree.dirs[0].totals.size == 4294967305 && ix.tree.dirs[0].totals.allocated == 4096
+    assert dir_row(ix.tree, 0, 0).size == 4294967305
+    assert dir_row(ix.tree, 1, 0).modified == 1234
+    let ranks: Vec<Ranking> = []
+    let result = page(mut ix.tree, mut ranks, 1, 0, 0)
+    assert result.items[0].name == "文書"
+    assert resolve("T", ix.tree, ranks, ["s","1","0","0","2"]) == "rT:\\A\\B\\文書"
+}
+
+test "layout accounts each hard link but allocates clusters once; resident data has no clusters" {
+    let ix = layout_new(5)
+    let p = fixture_batch()
+    p[64] = 5
+    p[78] = 3
+    p[80] = 5
+    assert layout_batch(mut ix, p)
+    assert complete_layout(ix)
+    finalize_layout_tree(mut ix.tree)
+    assert ix.tree.dirs[0].totals.files == 2 && ix.duplicates == 1
+    assert ix.tree.dirs[0].totals.size == 8589934610 && ix.tree.dirs[0].totals.allocated == 4096
+    assert (dir_row(ix.tree, 0, 1).flags & DUPLICATE) != 0
+    assert !layout_batch(mut ix, p)
+    let resident = layout_new(5)
+    p[132] = 4
+    assert layout_batch(mut resident, p)
+    assert resident.tree.dirs[0].totals.allocated == 0 && resident.tree.dirs[0].totals.size == 8589934610
+}
+
+test "layout rejects broken offsets, truncated names, counts, identifiers and cycles" {
+    for slot in [0u64, 2u64, 4u64, 8u64, 10u64, 20u64, 22u64, 24u64, 26u64, 60u64, 68u64, 92u64, 94u64, 114u64, 150u64] {
+        let ix = layout_new(5)
+        let p = fixture_batch()
+        p[slot] = 65534
+        assert !layout_batch(mut ix, p)
+    }
+    let ix = layout_new(5)
+    assert attach_name(mut ix, Metadata {frn: 50, attrs: DIRECTORY, modified: 0}, 51, [65u16], false)
+    assert !attach_name(mut ix, Metadata {frn: 51, attrs: DIRECTORY, modified: 0}, 50, [66u16], false)
+    assert !complete_layout(ix)
+}
+
+test "consecutive aliases update their ancestors once, with or without early parents" {
+    for parent_first in [true,false] {
+        let ix = layout_new(5)
+        let dir = Metadata { frn: 42, attrs: DIRECTORY, modified: 0 }
+        if parent_first { assert attach_name(mut ix, dir, 5, [66u16], false) }
+        let file = Metadata { frn: 101, attrs: 0, modified: 0, size: 8, allocated: 4096 }
+        assert attach_name(mut ix, file, 42, [67u16], false)
+        assert attach_name(mut ix, file, 42, [68u16], true)
+        if !parent_first { assert attach_name(mut ix, dir, 5, [66u16], false) }
+        assert flush_run(mut ix)
+        assert flush_run(mut ix)
+        finalize_layout_tree(mut ix.tree)
+        assert ix.tree.dirs[0].totals.size == 16 && ix.tree.dirs[0].totals.allocated == 4096
+        assert dir_row(ix.tree, 0, 0).allocated == 4096
+        assert ix.tree.dirs[0].totals.files == 2 && ix.tree.dirs[0].totals.dirs == 1
+        assert ix.duplicates == 1
+    }
+}
+
+test "reparse folders stay leaves and disconnected parents cannot be served" {
+    let ix = layout_new(5)
+    let edge = Metadata { frn: 20, attrs: DIRECTORY | REPARSE, modified: 0 }
+    assert attach_name(mut ix, edge, 5, [65u16], false)
+    assert child_id(dir_row(ix.tree, 0, 0)) == 0 && ix.links == 1
+    assert attach_name(mut ix, Metadata { frn: 21, attrs: 0, modified: 0, size: 1 }, 20, [66u16], false)
+    assert flush_run(mut ix)
+    ix.records = 2
+    assert !complete_layout(ix)
+    assert ix.tree.dirs[0].totals.size == 0
+}
+
+test "layout does not infer an unnamed data stream from a named attribute" {
+    let record_data = fixture_batch()
+    record_data[64] = 5
+    let ix = layout_new(5)
+    record_data[128] = 1
+    record_data[146] = 0
+    assert layout_batch(mut ix, record_data)
+    let bad = layout_new(5)
+    record_data[152] = 65
+    assert !layout_batch(mut bad, record_data)
+    let missing = layout_new(5)
+    record_data[22] = 0
+    assert !layout_batch(mut missing, record_data)
+}
+
+test "NTFS reserved entries do not count as files or as a complete tree by themselves" {
+    let index = layout_new(5)
+    let p = fixture_batch()
+    p[16] = 0
+    assert layout_batch(mut index, p)
+    assert !complete_layout(index)
+    p[16] = 44
+    p[64] = 11
+    assert layout_batch(mut index, p)
+    assert !complete_layout(index)
+    assert index.tree.dirs[0].totals.size == 0
+}

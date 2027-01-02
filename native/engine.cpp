@@ -34,7 +34,7 @@ struct Handle {
 void readPipe(HWND target, HANDLE read, unsigned long long session, std::shared_ptr<Mailbox> queue) {
     Handle pipe{read};
     std::string pending;
-    char bytes[16384];
+    char bytes[65536];
     DWORD n = 0;
     while (ReadFile(read, bytes, sizeof(bytes), &n, nullptr) && n) {
         pending.append(bytes,n);
@@ -69,9 +69,11 @@ void Engine::stop() {
 }
 
 bool Engine::send(const std::wstring& message) {
-    if (!writer || message.empty() || message.size() > 1024) return false;
+    if (!writer || message.empty() || message.size() > 2048) return false;
     // Never send a renderer-supplied path, newline or arbitrary verb.
-    auto start = message.rfind(L"w ",0)==0 || message.rfind(L"s ",0)==0 ? 2u : 0u;
+    const bool tagged = message.size() >= 2 && message[1] == L' ' &&
+        (message[0] == L'w' || message[0] == L's' || message[0] == L'q' || message[0] == L'h');
+    const auto start = tagged ? 2u : 0u;
     if (message.find_first_not_of(L"0123456789 ",start) != std::wstring::npos) return false;
     std::string line(message.begin(),message.end());
     line.push_back('\n');
@@ -79,12 +81,13 @@ bool Engine::send(const std::wstring& message) {
     return WriteFile(writer,line.data(),static_cast<DWORD>(line.size()),&n,nullptr) && n == line.size();
 }
 
-bool Engine::start(HWND target, const std::wstring& exe, wchar_t letter, unsigned long long session) {
+bool Engine::start(HWND target, const std::wstring& exe, wchar_t letter, unsigned long long session, unsigned parallel, bool layout) {
+    if (parallel > 64) return false;
     stop();
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
     Handle input, output, read, write, errors;
     if (!CreatePipe(&input.value,&write.value,&sa,65536) ||
-        !CreatePipe(&read.value,&output.value,&sa,65536)) return false;
+        !CreatePipe(&read.value,&output.value,&sa,262144)) return false;
     errors.value = CreateFileW(L"NUL",GENERIC_WRITE,FILE_SHARE_WRITE|FILE_SHARE_READ,&sa,OPEN_EXISTING,0,nullptr);
     if (errors.value == INVALID_HANDLE_VALUE) return false;
     STARTUPINFOEXW si{};
@@ -101,7 +104,12 @@ bool Engine::start(HWND target, const std::wstring& exe, wchar_t letter, unsigne
     if (!InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&size)) return false;
     PROCESS_INFORMATION pi{};
     std::wstring cmd = L"\"" + exe + L"\" ";
-    if (letter) { cmd += L"scan "; cmd += letter; } else cmd += L"drives";
+    if (letter) {
+        cmd += L"scan ";
+        cmd += letter;
+        if (parallel) cmd += L" " + std::to_wstring(parallel);
+        if (layout) cmd += L" --layout";
+    } else cmd += L"drives";
     const bool ok = UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         handles,sizeof(handles),nullptr,nullptr) && CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,
         CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,nullptr,nullptr,&si.StartupInfo,&pi);

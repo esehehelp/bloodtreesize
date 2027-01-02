@@ -1,0 +1,170 @@
+namespace canopy
+
+// Local NTFS IDs usually have a dense record number in the low 48 bits.
+// Treat that as an optimisation, NOT an identity rule. Store the other 16
+// bits losslessly and put all collisions and outliers in an exact set.
+// Up to 16M slots, backed by lazily committed 4 KiB pages, never by max(ID).
+priv struct FileIds { pages: Vec<Vec<u16>>, other: Set<u64> }
+
+priv fn file_ids() -> FileIds { FileIds { pages: [], other: Set.new() } }
+
+priv fn file_ids_eager() -> FileIds { FileIds { pages: Vec.filled<Vec<u16>>(8192, []), other: Set.new() } }
+
+@cold
+priv fn ensure_id_page(mut ids: FileIds, page: u64) {
+    if ids.pages.is_empty() { ids.pages = Vec.filled<Vec<u16>>(8192, []) }
+    if ids.pages[page].is_empty() { ids.pages[page] = Vec.filled<u16>(2048, 0) }
+}
+
+@inline
+@overflow(wrap)
+priv fn first_id(mut ids: FileIds, key: u64) -> bool {
+    let index = key & 0x0000ffffffffffffu64
+    let generation = key >> 48
+    if index >= 16777216 || generation == 65535 { return ids.other.insert(key) }
+    let page = index >> 11
+    let offset = index & 2047
+    if ids.pages.is_empty() || ids.pages[page].is_empty() { ensure_id_page(mut ids, page) }
+    let value = (generation + 1).to_u16()
+    let old = ids.pages[page][offset]
+    if old == value { return false }
+    if old != 0 { return ids.other.insert(key) }
+    ids.pages[page][offset] = value
+    true
+}
+
+// Fast variant when ids.pages was pre-sized to 8192 slots via file_ids_eager().
+@inline
+@overflow(wrap)
+priv fn first_id_eager(mut ids: FileIds, key: u64) -> bool {
+    let index = key & 0x0000ffffffffffffu64
+    let generation = key >> 48
+    if index >= 16777216 || generation == 65535 { return ids.other.insert(key) }
+    let page = index >> 11
+    let offset = index & 2047
+    if ids.pages[page].is_empty() { ensure_id_page(mut ids, page) }
+    let value = (generation + 1).to_u16()
+    let old = ids.pages[page][offset]
+    if old == value { return false }
+    if old != 0 { return ids.other.insert(key) }
+    ids.pages[page][offset] = value
+    true
+}
+
+// Direct 2-level paged map from 64-bit NTFS FRN to directory ID.
+// Packs (generation + 1) in the top 16 bits and (dir_id) in the low 48 bits.
+// Collisions (different generation for the same record slot) and out-of-range
+// indices fall back to an exact hash map, preserving full 64-bit identity.
+priv struct FrnMap { pages: Vec<Vec<u64>>, other: Map<u64, u64> }
+
+priv fn frn_map() -> FrnMap { FrnMap { pages: [], other: Map.new() } }
+
+priv fn frn_map_eager() -> FrnMap { FrnMap { pages: Vec.filled<Vec<u64>>(8192, []), other: Map.new() } }
+
+@cold
+priv fn ensure_frn_page(mut m: FrnMap, page: u64) {
+    if m.pages.is_empty() { m.pages = Vec.filled<Vec<u64>>(8192, []) }
+    if m.pages[page].is_empty() { m.pages[page] = Vec.filled<u64>(2048, 0) }
+}
+
+@inline
+@overflow(wrap)
+priv fn frn_lookup_eager(m: FrnMap, frn: u64) -> u64 {
+    let index = frn & 0x0000ffffffffffffu64
+    let generation = frn >> 48
+    if index < 16777216 && generation != 65535 {
+        let page = index >> 11
+        if !m.pages[page].is_empty() {
+            let entry = m.pages[page][index & 2047]
+            let tag = generation + 1
+            if (entry >> 48) == tag { return entry & 0x0000ffffffffffffu64 }
+            if entry == 0 { return std.u64.MAX }
+        } else {
+            return std.u64.MAX
+        }
+    }
+    if m.other.is_empty() { return std.u64.MAX }
+    m.other.lookup(frn) ?? std.u64.MAX
+}
+
+@inline
+@overflow(wrap)
+priv fn frn_lookup(m: FrnMap, frn: u64) -> u64 {
+    let index = frn & 0x0000ffffffffffffu64
+    let generation = frn >> 48
+    if index < 16777216 && generation != 65535 {
+        let page = index >> 11
+        if !m.pages.is_empty() && !m.pages[page].is_empty() {
+            let entry = m.pages[page][index & 2047]
+            let tag = generation + 1
+            if (entry >> 48) == tag { return entry & 0x0000ffffffffffffu64 }
+            if entry == 0 { return std.u64.MAX }
+        } else {
+            return std.u64.MAX
+        }
+    }
+    if m.other.is_empty() { return std.u64.MAX }
+    m.other.lookup(frn) ?? std.u64.MAX
+}
+
+@inline
+@overflow(wrap)
+priv fn frn_contains(m: FrnMap, frn: u64) -> bool {
+    frn_lookup(m, frn) != std.u64.MAX
+}
+
+@inline
+@overflow(wrap)
+priv fn frn_insert(mut m: FrnMap, frn: u64, id: u64) {
+    let index = frn & 0x0000ffffffffffffu64
+    let generation = frn >> 48
+    if index < 16777216 && generation != 65535 && id < 0x0000800000000000u64 {
+        let page = index >> 11
+        let offset = index & 2047
+        if m.pages.is_empty() || m.pages[page].is_empty() { ensure_frn_page(mut m, page) }
+        let old = m.pages[page][offset]
+        let packed = ((generation + 1) << 48) | id
+        if old == 0 || (old >> 48) == generation + 1 {
+            m.pages[page][offset] = packed
+            return
+        }
+    }
+    m.other.insert(frn, id)
+}
+
+// Lookup + one-shot visit marker for canonicalize_duplicates (uses bit 47 in-place,
+// avoiding a second FileIds table allocation and second random memory access).
+// Returns (status, orig_value):
+//   status == 0: not present in map
+//   status == 1: present and FIRST visit (marks visited in-place)
+//   status == 2: present and already visited
+@inline
+@overflow(wrap)
+priv fn frn_visit_dup(mut m: FrnMap, mut other_seen: Set<u64>, frn: u64, has_pages: bool, has_other: bool) -> (u8, u64) {
+    if has_pages {
+        let index = frn & 0x0000ffffffffffffu64
+        let generation = frn >> 48
+        if index < 16777216 && generation != 65535 {
+            let page = index >> 11
+            if !m.pages[page].is_empty() {
+                let off = index & 2047
+                let entry = m.pages[page][off]
+                let tag = generation + 1
+                if (entry >> 48) == tag {
+                    if (entry & 0x0000800000000000u64) == 0 {
+                        m.pages[page][off] = entry | 0x0000800000000000u64
+                        return (1u8, entry & 0x00007fffffffffffu64)
+                    }
+                    return (2u8, 0u64)
+                }
+                if entry == 0 { return (0u8, 0u64) }
+            } else {
+                return (0u8, 0u64)
+            }
+        }
+    }
+    if !has_other { return (0u8, 0u64) }
+    let orig = m.other.lookup(frn) ?? std.u64.MAX
+    if orig == std.u64.MAX { return (0u8, 0u64) }
+    if other_seen.insert(frn) { (1u8, orig) } else { (2u8, 0u64) }
+}

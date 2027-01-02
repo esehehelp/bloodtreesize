@@ -1,7 +1,7 @@
 import {DirectoryBrowser} from './browser.js';
 
 // One string channel, scoped to the local WebView origin by the window host.
-// The native side receives only a drive letter and numeric row references.
+// The native side receives only a drive letter and numeric fields (including search UTF-16 units).
 export function connect(port: WebViewPort): ExplorerApi {
   let serial = 0;
   let browser: DirectoryBrowser | undefined;
@@ -43,12 +43,22 @@ export function connect(port: WebViewPort): ExplorerApi {
   });
   return {
     drives: () => new Promise((resolve,reject) => {query={resolve,reject}; send('drives');}),
-    scan: letter => {
+    scan: (letter, parallel = 0, layout = false) => {
       if (!/^[A-Z]$/.test(letter)) return;
-      drive=letter; browser=undefined; send(`scan ${letter} ${++serial}`);
+      if (!Number.isInteger(parallel) || parallel < 0 || parallel > 64) return;
+      drive=letter; browser=undefined;
+      send(`${layout ? 'bulk' : 'scan'} ${letter} ${++serial}${parallel ? ` ${parallel}` : ''}`);
     },
     stop: () => {serial++; browser=undefined; send('stop');},
     watch: ids => {if (!browser) send(`w 0 ${ids.join(' ')}`);},
+    search: ({request,mode,kind,sensitive,width,order,text}) => {
+      if (!browser || !text.length || text.length > 256) return;
+      const units = Array.from({length:text.length},(_,i)=>text.charCodeAt(i));
+      send(`q ${request} ${mode} ${kind} ${+sensitive} ${+width} ${order} ${units.join(' ')}`);
+    },
+    revealHit: (request,index) => {
+      if (browser && Number.isSafeInteger(request) && Number.isSafeInteger(index)) send(`h ${request} ${index}`);
+    },
     action: (...args) => {
       try {browser?.action(...args);}
       catch {callback({event:'notice',message:'この名前またはパスはシェルで安全に扱えません。'});}

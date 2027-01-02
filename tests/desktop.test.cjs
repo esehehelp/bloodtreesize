@@ -110,3 +110,13 @@ test('expanded live branches survive unordered updates and final sorted pages', 
   assert.equal(t.live,false);
   assert.ok(t.expanded.has(6));
 });
+
+test('volume metadata can allocate child directory numbers before parents', () => {
+  const t = new Tree('C',()=>{});
+  t.preview({event:'progress',mode:'layout',files:1,dirs:3,bytes:30,allocated:3,preview:[
+    {id:1,count:1,items:[file]},
+    {id:0,count:1,items:[{...folder,child:9}]},
+    {id:9,count:1,items:[{...folder,child:1,name:'内側'}]},
+  ]});
+  assert.equal(pathOf(t.directories.get(1).children[0]),'C:\\資料\\内側\\report.xlsx');
+});

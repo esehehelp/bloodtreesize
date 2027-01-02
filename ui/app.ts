@@ -1,6 +1,7 @@
 import {account,bytes,ratio} from './layout.js';
 import {Tree,expandable,pathOf,weight,type Branch,type Visible} from './tree.js';
 import {drawMap} from './map.js';
+import {searchDialog} from './search.js';
 import {connect} from './bridge.js';
 
 const api = connect(window.chrome.webview);
@@ -62,20 +63,21 @@ function setStatus(text:string) {
 function capacity() {
   if (!drive) return;
   const {used,delta:gap,reserved,pool} = account(drive,stats);
+  const scope = drive.spaceScope;
   const p = ratio(used,drive.total);
-  el('driveName').textContent = `${drive.letter}:`;
+  el('driveName').textContent = `${drive.letter}:${drive.volumeId ? '' : '（媒体未確認）'}`;
   el('usedBar').style.width = p + '%';
   el('usedBar').classList.toggle('full',p >= 90);
-  el('percent').textContent = pct(p);
-  el('used').textContent = `使用中 ${bytes(used)} / ${bytes(drive.total)}`;
-  el('free').textContent = `空き ${bytes(drive.free)}`;
+  el('percent').textContent = scope === 'unknown' ? '' : pct(p);
+  el('used').textContent = scope === 'unknown' ? '容量取得不可' : `${scope === 'caller' ? 'クォータ内 ' : ''}使用中 ${bytes(used)} / ${bytes(drive.total)}`;
+  el('free').textContent = scope === 'unknown' ? '' : `空き ${bytes(drive.free)}`;
   const done = stats?.event === 'ready';
-  const delta = done ? gap : 0;
+  const delta = done ? gap ?? 0 : 0;
   el('reservedBar').style.width = ratio(reserved+pool,drive.total)+'%';
   el('reservedBar').style.left = ratio(used-reserved-pool,drive.total)+'%';
   el('reservedBar').title = `OS 予約・プール制約 ${bytes(reserved+pool)}`;
   el('gap').hidden = !done;
-  el('gap').textContent = (delta < 0 ? '超過 ' : '差分 ') + format(Math.abs(delta)) + ' ›';
+  el('gap').textContent = gap === undefined ? '集計の内訳 ›' : (delta < 0 ? '超過 ' : '差分 ') + format(Math.abs(delta)) + ' ›';
   el('diffBar').style.width = ratio(delta,drive.total)+'%';
   el('diffBar').style.left = ratio(used-reserved-pool-Math.max(0,delta),drive.total)+'%';
   el('diffBar').title = `使用中のうちファイルに帰属しない分 ${bytes(Math.max(0,delta))}`;
@@ -90,7 +92,8 @@ function toolbar() {
   button('scan').replaceChildren(icon(running ? 'cancel' : tree.ready ? 'refreshIcon' : 'play'),
     node('span',running ? '停止' : tree.ready ? '再走査' : '走査開始'));
   button('collapse').disabled = button('expandLevel').disabled = !tree.browsable;
-  button('reveal').disabled = !tree.selected.revision;
+  button('find').disabled = !tree.ready;
+  button('reveal').disabled = !tree.ready || !drive?.volumeId || !tree.selected.revision;
   button('rootMap').disabled = button('parentMap').disabled = !tree.browsable || !tree.zoom.parent;
   el('path').textContent = tree.browsable ? pathOf(tree.selected) : running ? '走査開始…' : 'ドライブを選択して走査開始';
   el('basis').textContent = `(${disk ? '割当容量' : '論理サイズ'} ↓)${tree.live ? ' ・ 暫定' : ''}`;
@@ -98,7 +101,7 @@ function toolbar() {
   el('mapTitle').title = pathOf(tree.zoom);
   el('mapTitle').textContent = `ツリーマップ　${pathOf(tree.zoom)}${stats ? ` (${format(weight(tree.zoom,tree.order))})` : ''}`;
   el('mapNote').textContent = !stats ? '使用中 / 空き' : running ? '集計中' : tree.live ? '暫定' : '';
-  const over = disk && tree.ready && drive && account(drive,stats).delta < 0;
+  const over = disk && tree.ready && drive && (account(drive,stats).delta ?? 0) < 0;
   if (over) el('mapNote').textContent += '（使用量超過・重複等あり）';
   el('mapNote').classList.toggle('warning',!!over);
 }
@@ -107,50 +110,67 @@ function driveButtons() {
   for (const d of drives) {
     const b = node('button',d.letter + ':');
     b.setAttribute('aria-pressed',String(d === drive));
-    b.title = d.ready ? `${d.letter}:  空き ${bytes(d.free)} / ${bytes(d.total)}　クリックで走査` : '利用できません';
+    b.title = d.ready ? `${d.letter}:  ${d.spaceScope === 'caller' ? 'クォータ内 ' : ''}空き ${bytes(d.free)} / ${bytes(d.total)}　クリックで走査` : '利用できません';
     b.disabled = !d.ready;
     b.onclick = () => { if (d !== drive || (!running && !tree.ready)) scan(d); };
     el('volumes').append(b);
   }
 }
-function reset(d:Volume) {
+function reset(d?:Volume) {
   api.stop();
   const order = tree.order;
-  tree = new Tree(d.letter,api.action);
+  tree = new Tree(d?.letter ?? '',api.action);
+  flat = [];
+  search.reset();
+  report.close();
+  el('accounting').replaceChildren();
   tree.order = order;
   stats = undefined;
   watched = '';
+  el('timing').title = '';
+  el('status').title = '';
+  el('links').title = '';
   running = false;
   drive = d;
   scroll.scrollTop = 0;
   for (const id of ['counts','timing','links','errors']) el(id).textContent = '';
-  driveButtons(); capacity(); notice('');
+  driveButtons(); notice('');
+  if (d) capacity();
+  else {
+    el('driveName').textContent = '利用可能なドライブがありません';
+    for (const id of ['percent','used','free']) el(id).textContent = '';
+    for (const id of ['usedBar','reservedBar','diffBar']) el(id).style.width = '0';
+    el('gap').hidden = true;
+  }
+}
+function stale() {
+  drives = [];
+  reset();
+  setStatus('媒体を再確認してください');
+  notice('走査対象が変わった可能性があります。ドライブ一覧を更新して再走査してください。');
+  render();
 }
 async function refresh() {
   button('refresh').disabled = true;
   try {
     drives = await api.drives();
     const same = drives.find(d => d.ready && d.letter === drive?.letter);
-    if (same) {
+    if (same?.volumeId && same.volumeId === drive?.volumeId) {
       drive = same;
       driveButtons(); capacity();
     } else {
-      const first = drives.find(d => d.ready);
-      if (first) { reset(first); setStatus('待機中'); }
-      else {
-        api.stop(); running = false; drive = undefined; stats = undefined;
-        tree = new Tree('',api.action);
-        driveButtons(); setStatus('未接続');
-        el('driveName').textContent = '利用可能なドライブがありません';
-        for (const id of ['percent','used','free','counts','timing','links','errors']) el(id).textContent = '';
-        el('usedBar').style.width = '0';
-      }
+      const hadScan = running || !!stats;
+      reset(same ?? drives.find(d => d.ready));
+      setStatus(drive ? '待機中' : '未接続');
+      if (hadScan) notice('走査時と同じ媒体であることを確認できないため、結果を破棄しました。');
     }
-    if (!drive) el('gap').hidden = true;
     render();
   } catch {
-    if (!drive) setStatus('ドライブの取得失敗');
+    drives = [];
+    reset();
+    setStatus('ドライブの取得失敗');
     notice('ドライブの取得に失敗しました。接続と canopy.exe を確認してください。');
+    render();
   } finally { button('refresh').disabled = false; }
 }
 function scan(d:Volume) {
@@ -159,24 +179,54 @@ function scan(d:Volume) {
   started = performance.now();
   setStatus('走査中');
   render();
-  api.scan(d.letter);
+  api.scan(d.letter, Number((el('parallel') as HTMLSelectElement).value), (el('layout') as HTMLInputElement).checked);
 }
 function stop() {
   api.stop(); running = false;
   setStatus('停止しました');
   render();
 }
+function scanMode(s:ProgressInfo) {
+  if (s.mode === 'layout') return s.workers > 1 ? 'NTFS 一括（先読みあり）' : 'NTFS 一括（逐次）';
+  if (!s.layoutError) return '通常走査';
+  const reason = ({5:'アクセス拒否',13:'メタデータの不整合',50:'非対応'} as Record<number,string>)[s.layoutError];
+  const stage = ({open:'ボリューム',query:'取得',record:'解析',tree:'階層'} as Record<string,string>)[s.layoutStage] ?? '一括';
+  return `通常走査（${stage}: ${reason ?? 'エラー '+s.layoutError}・${s.layoutMs} ms）`;
+}
 function progress(s:ProgressInfo) {
+  if (!drive || drive.volumeId !== s.volumeId) return stale();
+  if (stats && stats.mode !== s.mode) {
+    // No numeric ID or partial aggregate survives a failed layout attempt.
+    const order = tree.order;
+    tree = new Tree(drive!.letter,api.action);
+    tree.order = order;
+    watched = '';
+    scroll.scrollTop = 0;
+  }
   stats = s;
-  if (drive && s.total > 0) {
-    drive.total = s.total; drive.free = s.free;
+  el('status').title = scanMode(s);
+  if (s.event === 'progress') setStatus(s.mode === 'layout' ? '一括走査中' : '走査中');
+  if (s.event === 'ready') {
+    const {total,free,spaceScope,reserved,pool,spaceInfo} = s;
+    Object.assign(drive,{total,free,spaceScope,reserved,pool,spaceInfo});
     capacity(); driveButtons();
   }
   tree.preview(s);
   el('counts').textContent = `${count.format(s.files)} ファイル　${count.format(s.dirs)} フォルダー`;
   el('timing').textContent = `${(s.ms/1000).toFixed(2)} 秒　${s.ms ? count.format(Math.round((s.files+s.dirs)*1000/s.ms)) : '—'} 項目/秒`;
-  el('links').textContent = '';
-  el('links').title = s.ntfs ? `NTFS　ID 取得不可 ${s.missingIds} フォルダー` : 'このボリュームではハードリンクの重複除外なし';
+  if (s.timing) {
+    const {fixed,parallel,readUs,mergeUs,previewUs,rounds} = s.timing;
+    el('timing').title = [
+      scanMode(s),
+      ...(s.mode === 'layout' ? [] : [`並列度 ${parallel}（${fixed ? '固定' : '自動調整の基準値'} / 上限 ${Math.min(64,s.workers)}）`]),
+      `列挙・待機 ${(readUs/1000).toFixed(1)} ms`,
+      `集計 ${(mergeUs/1000).toFixed(1)} ms`,
+      `プレビュー送信 ${(previewUs/1000).toFixed(1)} ms`,
+      `${count.format(rounds)} バッチ`,
+    ].join('\n');
+  }
+  el('links').textContent = s.mode === 'layout' ? `一括 ${count.format(s.layoutRecords)} レコード` : s.layoutError ? '一括不可 → 通常' : '';
+  el('links').title = s.mode === 'layout' || s.layoutError ? scanMode(s) : s.ntfs ? `NTFS　ID 取得不可 ${s.missingIds} フォルダー` : 'このボリュームではハードリンクの重複除外なし';
   const fallback = (s.estimates ? `　概算 ${s.estimates}` : '') + (s.missingIds ? `　ID 不明 ${s.missingIds}` : '');
   el('errors').textContent = `読取エラー ${count.format(s.errors)}${fallback}`;
   el('errors').classList.toggle('warning', !!s.errors || !!fallback);
@@ -193,7 +243,8 @@ window.setInterval(() => {
 },200);
 
 function shell(n:Branch, command:'menu'|'reveal', shift = false) {
-  if (n.revision) api.action(n.revision,command,n.index,shift);
+  if (!drive?.volumeId) return notice('媒体未確認のため Explorer 操作はできません。');
+  if (tree.ready && n.revision && !button('refresh').disabled) api.action(n.revision,command,n.index,shift);
 }
 function navigateMap(n:Branch | undefined) {
   if (!tree.browsable || !n) return;
@@ -273,9 +324,10 @@ function driveRow(d:Volume, i:number) {
   start.disabled = !d.ready;
   start.onclick = e => {e.stopPropagation(); scan(d);};
   const type = ['不明','未接続','外部','ローカル','共有','光学','RAM'][d.kind];
+  if (d.spaceScope === 'caller') row.title = `${type} ・ ユーザーのクォータ内の容量`;
   const value = (n:number) => d.ready ? format(n) : '—';
   row.append(name,node('span',value(d.total)),node('span',value(used),'primary'),
-    node('span',value(d.free)),node('span',type),share(ratio(used,d.total)),start);
+    node('span',value(d.free)),node('span',d.spaceScope === 'caller' ? 'クォータ' : type),share(ratio(used,d.total)),start);
   row.onclick = () => {if (d.ready) scan(d);};
   return row;
 }
@@ -337,6 +389,10 @@ function expandLevel() {
   if (batch.length === 48) notice('負荷を抑えるため、1 回につき最大 48 フォルダーを展開します。');
   render();
 }
+const search = searchDialog(api,format);
+button('find').onclick = () => {
+  if (tree.ready && drive && stats) search.open(drive,tree.order,stats.errors);
+};
 button('reveal').onclick = () => shell(tree.selected,'reveal');
 button('expandLevel').onclick = expandLevel;
 button('collapse').onclick = () => {tree.collapse(); render(true);};
@@ -401,6 +457,9 @@ splitter.onkeydown = e => {
 const observer = new ResizeObserver(() => render());
 observer.observe(map); observer.observe(scroll);
 window.addEventListener('keydown', e => {
+  if (e.ctrlKey && e.key.toLowerCase() === 'f' && !report.open) {
+    e.preventDefault(); button('find').click(); return;
+  }
   if (e.key === 'F5') {e.preventDefault(); if (drive && !running) scan(drive);}
   if (e.key === 'Escape' && running && !el('prefs').matches(':popover-open')) stop();
 });
@@ -427,7 +486,9 @@ scroll.onkeydown = e => {
 };
 api.onUpdate(event => {
   switch (event.event) {
-    case 'failure': running = false; tree.ready = false; setStatus('走査失敗'); notice(event.message); render(); break;
+    case 'stale': stale(); break;
+    case 'search': search.accept(event); break;
+    case 'failure': search.reset(); running = false; tree.ready = false; setStatus('走査失敗'); notice(event.message); render(); break;
     case 'notice': notice(event.message); break;
     case 'page': tree.accept(event); if (event.id === 0 && event.error) setStatus(`ルート読取エラー ${event.error}`); render(); break;
     default: progress(event);
@@ -446,12 +507,20 @@ button('gap').onclick = () => {
     const row = node('div','','fact');
     row.append(node('span',name), node('span',value)); data.append(row);
   };
-  field('OS の使用量',bytes(used));
+  field('走査方式',scanMode(stats));
+  if (stats.layoutError) field('一括走査の中断位置',`${count.format(stats.layoutRecords)} 件処理後 / コード ${stats.layoutError}`);
   field('一覧で確認した割当容量',bytes(stats.allocated));
-  field('OS 予約領域',stats.spaceInfo ? bytes(reserved) : '取得不可（差分に含む）');
-  if (pool) field('ストレージプールで利用不可',bytes(pool));
-  field(delta >= 0 ? '差分' : '超過',`${bytes(Math.abs(delta))}  /  ${pct(ratio(Math.abs(delta),used))}`);
-  data.append(node('p','差分は消せるファイルの容量とは限りません。アクセスできないフォルダー、ファイルシステムの管理情報、復元ポイント、走査中の変更などを含み得ます。下の件数から内訳のバイト数は確定できません。'));
+  if (delta === undefined) {
+    if (drive.spaceScope === 'caller') field('ユーザーのクォータ内の使用量',bytes(used));
+    data.append(node('p','ドライブ全体の使用量が不明なため、割当容量との照合はできません。'));
+  } else {
+    field(drive.spaceScope === 'reported' ? 'OS の使用量（報告値）' : 'OS の使用量',bytes(used));
+    if (drive.spaceScope === 'reported') data.append(node('p','全体の空きとユーザーの利用可能量が同じため、OS の報告値で照合しています。クォータによっては総容量が制限されていることがあります。'));
+    field('OS 予約領域',drive.spaceInfo ? bytes(reserved) : '取得不可（差分に含む）');
+    if (pool) field('ストレージプールで利用不可',bytes(pool));
+    field(delta >= 0 ? '差分' : '超過',`${bytes(Math.abs(delta))}  /  ${pct(ratio(Math.abs(delta),used))}`);
+    data.append(node('p','差分は消せるファイルの容量とは限りません。アクセスできないフォルダー、ファイルシステムの管理情報、復元ポイント、走査中の変更などを含み得ます。下の件数から内訳のバイト数は確定できません。'));
+  }
   field('読み取りエラー（うちアクセス拒否）',`${count.format(stats.errors)}（${count.format(stats.denied)}）`);
   field('追跡しなかった再解析フォルダー',count.format(stats.links));
   field('集計したローカルのクラウドフォルダー',count.format(stats.cloud));

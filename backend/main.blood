@@ -12,58 +12,53 @@ priv struct Page {
     dirs: u64, error: u32, items: Vec<Item>, order: u64
 }
 
-priv fn item(dir: Directory, row: Entry, t: Totals, error: u32) -> Item {
-    let start = row.start.to_u64()
-    let name = std.utf16.utf16_to_utf8_lossy(dir.names.view_of()[start..start + row.length.to_u64()])
+priv fn item(tree: Tree, dir_estimated: bool, row: Entry, t: Totals, error: u32) -> Item {
+    let name = std.utf16.utf16_to_utf8_lossy(name_slice(tree.names, row.start, row.length))
     let ms = row.modified / 10000
     Item {
-        name, folder: row.folder, child: row.child, link: row.link, error,
+        name, folder: row.folder, child: child_id(row).to_u32(), link: (row.flags & LINK) != 0, error,
         size: if row.folder { t.size } else { row.size },
         allocated: if row.folder { t.allocated } else { row.allocated },
-        files: t.files, dirs: t.dirs, errors: t.errors, duplicate: row.duplicate,
-        estimated: if row.folder { t.estimates != 0 } else { dir.estimated },
+        files: t.files, dirs: t.dirs, errors: t.errors, duplicate: (row.flags & DUPLICATE) != 0,
+        estimated: if row.folder { t.estimates != 0 } else { dir_estimated },
         modified: if ms > 11644473600000 { ms - 11644473600000 } else { 0 }
     }
 }
 
-priv fn page(mut tree: Vec<Directory>, id: u64, offset: u64, order: u64) -> Page {
-    if tree[id].order != order {
-        if order == 1 {
-            tree[id].rows.sort_by { a, b => b.size.cmp(a.size) }
-        } else {
-            tree[id].rows.sort_by { a, b =>
-                if a.allocated == b.allocated { b.size.cmp(a.size) } else { b.allocated.cmp(a.allocated) }
-            }
-        }
-        // Slot references also resolve Explorer actions after re-sorting.
-        for slot in 0..tree[id].rows.len() {
-            let child = tree[id].rows[slot].child.to_u64()
-            if child != 0 { tree[child].slot = slot }
-        }
-        tree[id].order = order
+priv fn page(mut tree: Tree, mut ranks: Vec<Ranking>, id: u64, offset: u64, order: u64) -> Page {
+    if tree.dirs[id].rank == std.u64.MAX {
+        tree.dirs[id].rank = ranks.len()
+        ranks.push(Ranking { order: 99, left: 0, items: [] })
     }
-    let count = tree[id].rows.len()
-    let items: Vec<Item> = []
-    for i in offset..std.num.min(count, offset + 256) {
-        let row = tree[id].rows[i]
-        let child = row.child.to_u64()
-        if child == 0 { items.push(item(tree[id], row, Totals {}, 0)) }
-        else { items.push(item(tree[id], row, tree[child].totals, tree[child].error)) }
+    let index = tree.dirs[id].rank
+    let dir = tree.dirs[id]
+    let count = dir.row_len.to_u64()
+    let end = std.num.min(count, offset + 256)
+    let rows = dir_rows(tree, id)
+    rank_to(mut ranks[index], rows, order, end)
+    let items: Vec<Item> = Vec.with_capacity(end - offset)
+    for i in offset..end {
+        let row = rows[ranked_slot(ranks[index], i)]
+        let child = child_id(row)
+        if child == 0 { items.push(item(tree, dir.estimated, row, Totals {}, 0)) }
+        else { items.push(item(tree, dir.estimated, row, tree.dirs[child].totals, tree.dirs[child].error)) }
     }
-    let totals = tree[id].totals
+    let totals = dir.totals
     Page { event: "page", id, offset, count, size: totals.size, allocated: totals.allocated,
-        files: totals.files, dirs: totals.dirs, error: tree[id].error, items, order }
+        files: totals.files, dirs: totals.dirs, error: dir.error, items, order }
 }
 
 // Directory ID, offset, optional sort mode (0 allocation, 1 logical).
-priv fn serve(letter: str, mut tree: Vec<Directory>, mut line: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn serve(letter: str, identity: str, mut tree: Tree, mut line: std.bytes.Bytes) needs { Win, std.sys.Stdio } fails { std.sys.IoError } {
+    let ranks: Vec<Ranking> = []
+    let search = SearchCache { hits: [] }
     let buf = std.bytes.Bytes.new()
     loop {
         buf.clear()
         if std.sys.Stdio.read_in(mut buf)? == 0 { return }
         for b in buf.view_of() {
             if b != 10 {
-                if line.len() >= 1024 { return }
+                if line.len() >= 2048 { return }
                 line.push_byte(b)
                 continue
             }
@@ -72,8 +67,17 @@ priv fn serve(letter: str, mut tree: Vec<Directory>, mut line: std.bytes.Bytes) 
             let fields = text.trim().split(" ")
             if fields.is_empty() { continue }
             if fields[0] == "w" { continue }
-            if fields[0] == "s" {
-                let resolved = resolve(letter, tree, fields)
+            if fields[0] == "q" {
+                send(search_tree(letter, tree, fields, mut search))?
+                continue
+            }
+            if fields[0] == "s" || fields[0] == "h" {
+                if identity.is_empty() || volume_id(letter) != identity {
+                    std.sys.Stdio.write_out(STALE)?
+                    continue
+                }
+                let resolved = if fields[0] == "h" { reveal_hit(letter, tree, fields, search) }
+                    else { resolve(letter, tree, ranks, fields) }
                 std.sys.Stdio.write_out("!$resolved\n")?
                 continue
             }
@@ -81,58 +85,117 @@ priv fn serve(letter: str, mut tree: Vec<Directory>, mut line: std.bytes.Bytes) 
             let id = std.num.parse_u64(fields[0]) ?? std.u64.MAX
             let offset = std.num.parse_u64(fields[1]) ?? std.u64.MAX
             let order = if fields.len() == 3 { std.num.parse_u64(fields[2]) ?? std.u64.MAX } else { 0u64 }
-            if id >= tree.len() || offset > tree[id].rows.len() || order > 1 { return }
-            send(page(mut tree, id, offset, order))?
+            if id >= tree.dirs.len() || offset > tree.dirs[id].row_len.to_u64() || order > 1 { return }
+            send(page(mut tree, mut ranks, id, offset, order))?
         }
     }
 }
 
+priv fn collect(opt: Options, letter: str, mut watch: Watch) -> Tree
+    needs { Win, LayoutApi, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let env = std.num.parse_u64(std.os.env("BLOOD_THREADS") ?? "") ?? 0u64
+    let started = std.perf.now_ns()
+    let attempt = LayoutAttempt {}
+    if opt.layout {
+        let fast = try_layout(letter, mut watch, started, mut attempt, opt.threads != 1)?
+        if !fast.dirs.is_empty() { return fast }
+        if attempt.error == 0 { attempt.error = 13 }
+        watch.ids.clear()
+    }
+    scan(letter, opt.root, mut watch, opt.threads, env > 0, started, attempt)?
+}
+
+priv fn cli_error(problem: CliProblem) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(std.json.encode(problem))
+    if problem.error == "usage" { 2 } else { 1 }
+}
+
+priv const STALE: str = "{\"event\":\"stale\"}\n"
+
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, Win } {
-        let args = std.os.args()
+    provide { std.sys.Host, std.tasks.PoolTasks, Win, LayoutApi } {
+        let args = provide { Arguments, std.Unsafe } { wide_args() catch { e => return cli_error(e) } }
         if args.len() == 1 && args[0] == "drives" {
             send(volumes())?
             return 0
         }
-        if args.len() != 2 || args[0] != "scan" || args[1].len() != 1 || !"ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(args[1]) {
-            std.sys.Stdio.eprintln("usage: canopy drives | canopy scan C")
-            return 2
+        if (args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help")) ||
+            (args.len() == 2 && (args[0] == "report" || args[0] == "find") && args[1] == "--help") {
+            std.sys.Stdio.write_out(HELP)?
+            return 0
         }
-        let watch = Watch { ids: [], line: std.bytes.Bytes.new() }
-        let tree = scan(args[1], mut watch)?
-        serve(args[1], mut tree, mut watch.line)?
+        if args.len() == 1 && args[0] == "--version" {
+            std.sys.Stdio.write_out("0.7.0\n")?
+            return 0
+        }
+        let opt = options(args) catch { e => return cli_error(e) }
+        let letter = opt.root[0..1].clone()
+        let watch = Watch { ids: [], line: std.bytes.Bytes.new(), volume_id: volume_id(letter), one_shot: opt.report }
+        let tree = collect(opt, letter, mut watch)?
+        let .Some(stats) = move watch.result else {
+            return cli_error(CliProblem { error: "scan", message: "scan did not finish" })
+        }
+        let drive = volume(letter)
+        if stats.volumeId != drive.volumeId {
+            if opt.report { return cli_error(CliProblem { error: "scan", message: "volume changed during scan" }) }
+            std.sys.Stdio.write_out(STALE)?
+            return 0
+        }
+        stats.total = drive.total
+        stats.free = drive.free
+        stats.reserved = drive.reserved
+        stats.pool = drive.pool
+        stats.spaceInfo = drive.spaceInfo
+        stats.spaceScope = move drive.spaceScope
+        if !opt.report {
+            send(stats)?
+            serve(letter, stats.volumeId, mut tree, mut watch.line)?
+            return 0
+        }
+        if tree.dirs[0].error != 0 {
+            return cli_error(CliProblem { error: "root", message: "cannot enumerate root", code: tree.dirs[0].error })
+        }
+        send(report(tree, opt, move stats))?
         0
     }
 }
 
 // Resolve a row from a directory with the matching sort order. Refuse
 // ambiguous Win32 names, including unpaired UTF-16 and embedded newlines.
-priv fn safe_part(dir: Directory, row: Entry) -> str {
-    let start = row.start.to_u64()
-    let name = std.utf16.utf16_to_utf8_strict(dir.names.view_of()[start..start + row.length.to_u64()]) ?? ""
+priv fn safe_part(names: NamePool, row: Entry) -> str {
+    let name = std.utf16.utf16_to_utf8_strict(name_slice(names, row.start, row.length)) ?? ""
     if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return "" }
-    for i in 0..name.len() {
-        let c = name.byte(i)
+    let bytes: [u8] = name
+    for c in bytes {
         if c < 32 || c == 34 || c == 42 || c == 47 || c == 58 || c == 60 || c == 62 || c == 63 || c == 92 || c == 124 { return "" }
     }
     name
 }
 
-priv fn resolve(letter: str, tree: Vec<Directory>, fields: Vec<str>) -> str {
+priv fn resolve(letter: str, tree: Tree, ranks: Vec<Ranking>, fields: Vec<str>) -> str {
     if fields.len() != 5 { return "" }
     let id = std.num.parse_u64(fields[1]) ?? std.u64.MAX
     let index = std.num.parse_u64(fields[2]) ?? std.u64.MAX
     let order = std.num.parse_u64(fields[3]) ?? 99u64
-    if id >= tree.len() || index >= tree[id].rows.len() || order > 1 || tree[id].order != order { return "" }
+    if id >= tree.dirs.len() || tree.dirs[id].rank >= ranks.len() || order > 1 { return "" }
+    let r = tree.dirs[id].rank
+    if ranks[r].order != order || index >= ranked_count(ranks[r]) { return "" }
+    index = ranked_slot(ranks[r], index)
     let verb = match fields[4] { "0" => "m", "1" => "x", "2" => "r", _ => return "" }
+    shell_path(letter, tree, id, index, verb)
+}
+
+priv fn shell_path(letter: str, tree: Tree, parent: u64, slot: u64, verb: str) -> str {
+    let id = parent
+    let index = slot
     let parts: Vec<str> = []
     loop {
-        let part = safe_part(tree[id], tree[id].rows[index])
+        let part = safe_part(tree.names, dir_row(tree, id, index))
         if part.is_empty() { return "" }
         parts.push(part)
         if id == 0 { break }
-        index = tree[id].slot
-        id = tree[id].parent
+        index = tree.dirs[id].slot
+        id = tree.dirs[id].parent
     }
     let out = "${verb}${letter}:"
     while !parts.is_empty() {

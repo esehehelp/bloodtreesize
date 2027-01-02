@@ -11,63 +11,73 @@ test "FileFullDirectoryInfo follows byte offsets and preserves sizes above 4 GiB
     data[36 + 28] = 16
     data[36 + 30] = 2
     data[36 + 34] = 97
-    let dir = empty_dir()
-    assert unpack(mut dir, data, false)
-    assert dir.rows.len() == 2
-    assert dir.totals.files == 1
-    assert dir.totals.size == 4294967298
-    assert dir.rows[1].folder
-    let tree: Vec<Directory> = []
-    tree.push(move dir)
-    assert page(mut tree, 0, 0, 0).items[0].name == "テス"
+    let list = Listing {}
+    let sc = new_scratch()
+    assert unpack(mut list, mut sc, data, false)
+    assert list.row_len == 2
+    assert list.totals.files == 1
+    assert list.totals.size == 4294967298
+    assert sc.rows[1].folder
+    let ranks: Vec<Ranking> = []
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    let seen = file_ids()
+    let todo: Vec<u64> = []
+    let _ = commit_listing(mut tree, 0, list, sc.rows.view_of(), sc.names.view_of(), false, mut seen, mut todo)
+    assert page(mut tree, mut ranks, 0, 0, 0).items[0].name == "テス"
 }
 
 test "malformed record lengths and overlapping offsets stop the batch" {
     let data = [0u16; 36]
-    let dir = empty_dir()
+    let list = Listing {}
+    let sc = new_scratch()
     data[30] = 5
-    assert !unpack(mut dir, data, false)
+    assert !unpack(mut list, mut sc, data, false)
     data[30] = 8
-    assert !unpack(mut dir, data, false)
+    assert !unpack(mut list, mut sc, data, false)
     data[30] = 2
     data[0] = 8
-    assert !unpack(mut dir, data, false)
+    assert !unpack(mut list, mut sc, data, false)
 }
 
 test "skip dot entries and reparse traversal, aggregate then sort, including empty folders" {
-    let root = empty_dir()
-    record(mut root, [46u16], DIRECTORY, 0, 0, 0, 0)
-    record(mut root, [46u16, 46u16], DIRECTORY, 0, 0, 0, 0)
-    record(mut root, [65u16], 0, 3, 3, 0, 0)
-    record(mut root, [66u16], DIRECTORY | REPARSE, 0, 0, 0, 0)
-    record(mut root, [67u16], DIRECTORY, 0, 0, 0, 0)
-    let tree: Vec<Directory> = []
-    tree.push(empty_dir())
-    let pending: Vec<Job> = []
+    let list = Listing {}
+    let sc = new_scratch()
+    record_entry(mut list, mut sc, [46u16], DIRECTORY, 0, 0, 0, 0, 0)
+    record_entry(mut list, mut sc, [46u16, 46u16], DIRECTORY, 0, 0, 0, 0, 0)
+    record_entry(mut list, mut sc, [65u16], 0, 3, 3, 0, 0, 0)
+    record_entry(mut list, mut sc, [66u16], DIRECTORY | REPARSE, 0, 0, 0, 0, 0xa0000003)
+    record_entry(mut list, mut sc, [67u16], DIRECTORY, 0, 0, 0, 0, 0)
+    assert !list.needs_probe
+    let ranks: Vec<Ranking> = []
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    let pending: Vec<u64> = []
+    let seen = file_ids()
     let base = std.utf16.utf8_to_utf16("\\\\?\\D:\\")
     base.push(0)
-    schedule_children(mut root, 0, base, mut pending, mut tree)
-    assert root.links == 1
-    assert root.rows.len() == 3
+    let _ = commit_listing(mut tree, 0, list, sc.rows.view_of(), sc.names.view_of(), false, mut seen, mut pending)
+    assert tree.dirs[0].links == 1
+    assert tree.dirs[0].row_len == 3
     assert pending.len() == 1
-    assert pending[0].path.len() == 9
-    tree[0] = move root
-    record(mut tree[1], [68u16], 0, 6, 6, 0, 0)
+    assert full_path(tree, base, pending[0]).len() == 9
+    record_direct(mut tree, 1, [68u16], 0, 6, 6, 0, 0)
     propagate(mut tree, 1)
-    let first = page(mut tree, 0, 0, 0)
+    let first = page(mut tree, mut ranks, 0, 0, 0)
     assert first.size == 9 && first.files == 2
     assert first.items[0].name == "C" && first.items[0].size == 6
     assert first.items[0].child == 1
     assert first.items[2].link && first.items[2].child == 0
-    assert page(mut tree, 0, 3, 0).items.is_empty()
+    assert page(mut tree, mut ranks, 0, 3, 0).items.is_empty()
 }
 
 test "lazy sorting and page boundaries" {
-    let tree: Vec<Directory> = []
-    tree.push(empty_dir())
-    for i in 0..257u64 { record(mut tree[0], [65u16], 0, i, i, 0, 0) }
-    let first = page(mut tree, 0, 0, 0)
-    let last = page(mut tree, 0, 256, 0)
+    let ranks: Vec<Ranking> = []
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    for i in 0..257u64 { record_direct(mut tree, 0, [65u16], 0, i, i, 0, 0) }
+    let first = page(mut tree, mut ranks, 0, 0, 0)
+    let last = page(mut tree, mut ranks, 0, 256, 0)
     assert first.items.len() == 256 && first.items[0].size == 256
     assert last.items.len() == 1 && last.items[0].size == 0
 }
@@ -79,47 +89,49 @@ test "sparse allocation and NTFS identities: don't double-charge links" {
     data[30] = 2
     data[36] = 42
     data[40] = 70
-    let dir = empty_dir()
-    assert unpack(mut dir, data, true)
-    record(mut dir, [71u16], 0, 1099511627776, 4096, 0, 42)
-    record(mut dir, [72u16], 0, 8192, 8192, 0, 43)
-    let seen: Set<u64> = Set.new()
-    assert unique_bytes(mut dir, mut seen) == 1
-    assert dir.totals.allocated == 12288
-    assert dir.totals.size == 2199023263744
-    let tree: Vec<Directory> = []
-    tree.push(move dir)
-    let disk = page(mut tree, 0, 0, 0)
+    let list = Listing {}
+    let sc = new_scratch()
+    assert unpack(mut list, mut sc, data, true)
+    record_entry(mut list, mut sc, [71u16], 0, 1099511627776, 4096, 0, 42, 0)
+    record_entry(mut list, mut sc, [72u16], 0, 8192, 8192, 0, 43, 0)
+    let seen = file_ids()
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    let todo: Vec<u64> = []
+    assert commit_listing(mut tree, 0, list, sc.rows.view_of(), sc.names.view_of(), true, mut seen, mut todo) == 1
+    assert tree.dirs[0].totals.allocated == 12288
+    assert tree.dirs[0].totals.size == 2199023263744
+    let ranks: Vec<Ranking> = []
+    let disk = page(mut tree, mut ranks, 0, 0, 0)
     assert disk.items[0].name == "H" && disk.items[2].duplicate
-    let logical = page(mut tree, 0, 0, 1)
+    let logical = page(mut tree, mut ranks, 0, 0, 1)
     assert logical.items[0].size == 1099511627776
 }
 
 test "live contributions propagate once and shell slots survive sorting" {
-    let root = empty_dir()
-    record(mut root, [65u16], 0, 900, 1, 0, 0)
-    record(mut root, [66u16], DIRECTORY, 0, 0, 0, 0)
-    let tree: Vec<Directory> = []
-    tree.push(empty_dir())
-    let pending: Vec<Job> = []
-    let base = std.utf16.utf8_to_utf16("D:\\")
-    base.push(0)
-    schedule_children(mut root, 0, base, mut pending, mut tree)
-    root.listed = true
-    tree[0] = move root
-    tree[1].listed = true
-    record(mut tree[1], [67u16], 0, 20, 20, 0, 0)
+    let list = Listing {}
+    let sc = new_scratch()
+    record_entry(mut list, mut sc, [65u16], 0, 900, 1, 0, 0, 0)
+    record_entry(mut list, mut sc, [66u16], DIRECTORY, 0, 0, 0, 0, 0)
+    let ranks: Vec<Ranking> = []
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    let pending: Vec<u64> = []
+    let seen = file_ids()
+    let _ = commit_listing(mut tree, 0, list, sc.rows.view_of(), sc.names.view_of(), false, mut seen, mut pending)
+    tree.dirs[1].listed = true
+    record_direct(mut tree, 1, [67u16], 0, 20, 20, 0, 0)
     propagate(mut tree, 1)
     let watched: Vec<u64> = [1u64]
     let frames = preview(tree, watched)
     assert frames.len() == 2 && frames[1].items[0].name == "C"
-    assert tree[0].totals.allocated == 21
-    let _ = page(mut tree, 0, 0, 0)
-    let _ = page(mut tree, 1, 0, 0)
-    assert resolve("D", tree, ["s","1","0","0","2"]) == "rD:\\B\\C"
-    let _ = page(mut tree, 0, 0, 1)
-    assert resolve("D", tree, ["s","1","0","0","0"]) == "mD:\\B\\C"
-    assert resolve("D", tree, ["s","0","0","0","0"]) == ""
+    assert tree.dirs[0].totals.allocated == 21
+    let _ = page(mut tree, mut ranks, 0, 0, 0)
+    let _ = page(mut tree, mut ranks, 1, 0, 0)
+    assert resolve("D", tree, ranks, ["s","1","0","0","2"]) == "rD:\\B\\C"
+    let _ = page(mut tree, mut ranks, 0, 0, 1)
+    assert resolve("D", tree, ranks, ["s","1","0","0","0"]) == "mD:\\B\\C"
+    assert resolve("D", tree, ranks, ["s","0","0","0","0"]) == ""
     assert cloud_tag(0x9000301a) && !cloud_tag(0xa0000003) && !cloud_tag(0xa000000c)
 }
 
@@ -132,12 +144,173 @@ test "a storage reserve is contained in reserved space, not extra file usage" {
     data[7] = 90
     data[8] = 70
     data[11] = (512u64 << 32) | 8u64
-    let stats = Progress { event: "ready", ntfs: true, workers: 1, preview: [], issues: [] }
-    apply_space(data, mut stats)
-    assert stats.spaceInfo
-    assert stats.total - stats.free - stats.pool - stats.reserved == 800 * 4096
-    stats.spaceInfo = false
+    let drive = Volume { volumeId: "test", letter: "T", kind: 3 }
+    fallback_space(mut drive, 100, 40, 400)
+    assert drive.spaceScope == "caller" && drive.total == 100 && drive.free == 40
+    let valid = data[7]
     data[7] = 200
-    apply_space(data, mut stats)
-    assert !stats.spaceInfo
+    apply_space(data, mut drive)
+    assert !drive.spaceInfo && drive.spaceScope == "caller" && drive.free == 40
+    fallback_space(mut drive, 1000, 400, 400)
+    assert drive.spaceScope == "reported" && drive.total - drive.free == 600
+    data[7] = valid
+    apply_space(data, mut drive)
+    assert drive.spaceInfo && drive.spaceScope == "volume"
+    assert drive.total - drive.free - drive.pool - drive.reserved == 800 * 4096
+}
+
+test "dense identities compare all 64 bits, including colliding generations and outliers" {
+    let ids = file_ids()
+    let reference: Set<u64> = Set.new()
+    for _n in 0..2u64 {
+        for id in [1u64, 2047u64, 2048u64, 16777215u64, 16777216u64, 0x0123456789abu64] {
+            for tag in [0u64, 1u64, 2u64, 65534u64, 65535u64, 0u64, 2u64] {
+                let key = (tag << 48) | id
+                assert first_id(mut ids, key) == reference.insert(key)
+            }
+        }
+    }
+}
+
+test "paged FRN map preserves full 64-bit identities including collisions and outliers" {
+    let fm = frn_map()
+    let ref_map: Map<u64, u64> = Map.new()
+    let next_id = 1u64
+    for id in [5u64, 2047u64, 2048u64, 16777215u64, 16777216u64, 0x0123456789abu64] {
+        for tag in [0u64, 1u64, 2u64, 65534u64, 65535u64] {
+            let key = (tag << 48) | id
+            assert frn_lookup(fm, key) == std.u64.MAX
+            frn_insert(mut fm, key, next_id)
+            ref_map.insert(key, next_id)
+            next_id += 1
+        }
+    }
+    for id in [5u64, 2047u64, 2048u64, 16777215u64, 16777216u64, 0x0123456789abu64] {
+        for tag in [0u64, 1u64, 2u64, 65534u64, 65535u64] {
+            let key = (tag << 48) | id
+            assert frn_contains(fm, key)
+            assert frn_lookup(fm, key) == (ref_map.lookup(key) ?? 0u64)
+        }
+    }
+}
+
+test "worker path cache resets the terminator on shorter siblings and preserves nested UTF16" {
+    let base = std.utf16.utf8_to_utf16("\\\\?\\D:\\")
+    base.push(0)
+    let list = Listing {}
+    let sc = new_scratch()
+    record_entry(mut list, mut sc, std.utf16.utf8_to_utf16("資料 📂"), DIRECTORY, 0, 0, 0, 0, 0)
+    let todo: Vec<u64> = []
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    let seen = file_ids()
+    let _ = commit_listing(mut tree, 0, list, sc.rows.view_of(), sc.names.view_of(), false, mut seen, mut todo)
+    let sub = Listing {}
+    let sc2 = new_scratch()
+    record_entry(mut sub, mut sc2, std.utf16.utf8_to_utf16("long name"), DIRECTORY, 0, 0, 0, 0, 0)
+    record_entry(mut sub, mut sc2, [65u16], DIRECTORY, 0, 0, 0, 0, 0)
+    let _ = commit_listing(mut tree, 1, sub, sc2.rows.view_of(), sc2.names.view_of(), false, mut seen, mut todo)
+    let temp = full_path(tree, base, 2)
+    let n = tree.dirs[3].path_len
+    fill_path(mut temp[0..n], tree, base, 3, true)
+    assert temp[n - 1] == 0
+    assert std.utf16.utf16_to_utf8_lossy(temp.view_of()[0..n-1]) == "\\\\?\\D:\\資料 📂\\A"
+}
+
+test "parallelism tuning ignores tiny and skewed batches, respects a pin and tolerates a slow outlier" {
+    let p = parallelism(16, false)
+    observe(mut p, 3, 0, 40000)
+    observe(mut p, 512, 90000, 900000)
+    assert p.step == 0
+    for cost in [100u64, 65u64, 100u64, 900u64, 100u64, 65u64] {
+        observe(mut p, 512, 0, cost * 8192)
+    }
+    assert p.best == 8 && p.trial == 12
+    let fixed = parallelism(12, true)
+    for _i in 0..80u64 { observe(mut fixed, 1024, 0, 100000) }
+    assert active_width(fixed) == 12
+    assert active_width(parallelism(1, false)) == 1
+}
+
+test "ranking across arbitrary boundaries matches a full stable sort and leaves parent slots intact" {
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    for i in 0..521u64 {
+        record_direct(mut tree, 0, [65u16], 0, (i * 73) % 101, (i * 17) % 11, 0, 0)
+    }
+    let rows = dir_rows(tree, 0)
+    let rank = Ranking { order: 99, left: 0, items: [] }
+    for mode in [0u64, 1u64, 0u64] {
+        let sorted = rows.to_vec()
+        if mode == 0 {
+            sorted.sort_by { a,b => if a.allocated == b.allocated { b.size.cmp(a.size) } else { b.allocated.cmp(a.allocated) } }
+        } else { sorted.sort_by { a,b => b.size.cmp(a.size) } }
+        for end in [1u64, 256u64, 490u64, 128u64, 521u64] {
+            rank_to(mut rank, rows, mode, end)
+            for j in 0..end { assert ranked_slot(rank, j) == sorted[j].start.to_u64() }
+        }
+    }
+}
+
+test "unranked entries cannot be shell targets, identities on files are never child rows" {
+    let ranks: Vec<Ranking> = []
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    for i in 0..300u64 { record_direct(mut tree, 0, [65u16], 0, i, i, 0, 0x1000000000000u64 + i) }
+    let first = page(mut tree, mut ranks, 0, 0, 0)
+    assert first.items[0].child == 0
+    assert ranks[0].left == 44
+    assert resolve("D", tree, ranks, ["s","0","256","0","2"]) == ""
+    let _ = page(mut tree, mut ranks, 0, 256, 0)
+    assert resolve("D", tree, ranks, ["s","0","256","0","2"]) == "rD:\\A"
+}
+
+test "canonicalize_duplicates restores canonical DFS hard-link attribution regardless of commit order" {
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    let seen = file_ids()
+    let dup_alloc = frn_map()
+    let dup_bloom = [0u64; 64]
+    let kids: Vec<u64> = []
+
+    // Root has two subdirs: A (dir 1) and B (dir 2).
+    let lroot = Listing {}
+    let sroot = new_scratch()
+    record_entry(mut lroot, mut sroot, [65u16], DIRECTORY, 0, 0, 0, 0, 0)
+    record_entry(mut lroot, mut sroot, [66u16], DIRECTORY, 0, 0, 0, 0, 0)
+    let _ = commit_listing_with_dups(mut tree, 0, lroot, sroot.rows.view_of(), sroot.names.view_of(), true, mut seen, mut dup_alloc, mut dup_bloom, true, mut kids)
+    assert kids.len() == 2
+
+    // Simulate concurrent worker finishing dir B (id 2) BEFORE dir A (id 1),
+    // with two hard-linked files (one dense FRN, one outlier FRN >= 16M).
+    let key_dense = (3u64 << 48) | 12345u64
+    let key_outlier = (5u64 << 48) | 20000000u64
+
+    let lb = Listing {}
+    let sb = new_scratch()
+    record_entry(mut lb, mut sb, [88u16], 0, 4096, 4096, 0, key_dense, 0)
+    record_entry(mut lb, mut sb, [89u16], 0, 8192, 8192, 0, key_outlier, 0)
+    assert commit_listing_with_dups(mut tree, 2, lb, sb.rows.view_of(), sb.names.view_of(), true, mut seen, mut dup_alloc, mut dup_bloom, false, mut kids) == 0
+    propagate(mut tree, 2)
+
+    let la = Listing {}
+    let sa = new_scratch()
+    record_entry(mut la, mut sa, [70u16], 0, 4096, 4096, 0, key_dense, 0)
+    record_entry(mut la, mut sa, [71u16], 0, 8192, 8192, 0, key_outlier, 0)
+    assert commit_listing_with_dups(mut tree, 1, la, sa.rows.view_of(), sa.names.view_of(), true, mut seen, mut dup_alloc, mut dup_bloom, false, mut kids) == 2
+    propagate(mut tree, 1)
+
+    // Before canonicalization, B got the bytes and A got 0.
+    assert tree.dirs[1].totals.allocated == 0
+    assert tree.dirs[2].totals.allocated == 12288
+
+    // After canonicalization, A (earlier in DFS pre-order) owns both files and B has 0.
+    canonicalize_duplicates(mut tree, mut dup_alloc, dup_bloom, true)
+    assert tree.dirs[1].totals.allocated == 12288
+    assert tree.dirs[2].totals.allocated == 0
+    assert tree.dirs[0].totals.allocated == 12288
+    assert dir_row(tree, 0, 0).allocated == 12288
+    assert dir_row(tree, 0, 1).allocated == 0
+    assert (dir_row(tree, 1, 0).flags & DUPLICATE) == 0
+    assert (dir_row(tree, 2, 0).flags & DUPLICATE) != 0
 }

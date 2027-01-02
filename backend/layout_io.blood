@@ -1,0 +1,48 @@
+namespace canopy
+
+// Metadata only. No raw sector reads, locks, privilege changes, or elevation.
+priv shareable extern service LayoutApi {
+    fn control(h: u64, code: u32, @ptr request: [u64], length: u32, @ptr mut out: [u16], capacity: u32,
+        mut returned: u32, overlapped: Option<std.ffi.Ptr<u8>>) -> i32 = "DeviceIoControl"
+}
+
+// Reject mapped folders, redirected roots and non-NTFS before opening the
+// volume. FileIdInfo supplies the reference including the root's generation.
+priv fn open_layout(letter: str, mut root_id: u64, mut failure: u32) -> u64 needs { Win, LayoutApi } {
+    failure = 50
+    let path = std.utf16.utf8_to_utf16("$letter:\\")
+    path.push(0)
+    if Win.kind(path) != 3 || !is_ntfs(letter) { return 0 }
+    let guid = [0u16; 64]
+    if Win.mount(path, mut guid, 64) == 0 { failure = Win.error(); return 0 }
+    let n = 0u64
+    while n < 64 && guid[n] != 0 { n += 1 }
+    if n == 0 || n == 64 || guid[n - 1] != 92 { return 0 }
+    let root = Win.open(path, 0, 7, .None, 3, 0x02200000, 0)
+    if root == std.u64.MAX { failure = Win.error(); return 0 }
+    defer { let _ = Win.close(root) }
+    let info = [0u16; 12]
+    if Win.query(root, 18, mut info, 24) == 0 { failure = Win.error(); return 0 }
+    root_id = word64(info, 4)
+    if (root_id & MFT_MASK) != MFT_ROOT { return 0 }
+    guid[n - 1] = 0
+    // FILE_ANY_ACCESS: only request a metadata handle. The file system
+    // decides whether the caller may perform the volume-wide query.
+    let h = Win.open(guid, 0, 7, .None, 3, 0, 0)
+    if h == std.u64.MAX { failure = Win.error(); return 0 }
+    h
+}
+
+priv fn next_layout(h: u64, first: bool, mut buffer: [u16], mut returned: u32) -> u32 needs { Win, LayoutApi } {
+    // QUERY_FILE_LAYOUT_INPUT: no filter; names, streams, basic metadata,
+    // resident and unallocated streams. RESTART on the very first request only.
+    // The SDK union requires 8-byte alignment; flags are the second DWORD.
+    let input = [0u64; 4]
+    input[0] = (if first { 0x37u64 } else { 0x36u64 }) << 32
+    let capacity = (buffer.len() * 2).to_u32()
+    if LayoutApi.control(h, 0x90277, input, 32, mut buffer, capacity, mut returned, .None) == 0 {
+        let err = Win.error()
+        return if err == 0 { 13u32 } else { err }
+    }
+    0
+}

@@ -41,6 +41,10 @@
       <label>文字サイズ<select id="fontSize"><option>12</option><option selected>13</option><option>14</option><option>15</option><option>16</option><option>17</option></select></label>
       <label>コントラスト<select id="contrast"><option value="soft">控えめ</option><option value="normal" selected>標準</option><option value="high">高め</option></select></label>
       <label>容量の単位<select id="units" title="自動は Windows 表記（1 GB = 1,024³ バイト）"><option value="auto">自動</option><option>GiB</option><option>MiB</option><option>KiB</option><option>B</option></select></label>
+      <label title="ローカル NTFS に限りボリュームのメタデータを照会。通常の一覧と対象が異なる場合があります。利用不可なら通常走査に戻ります。">NTFS 一括走査（試験）<input type="checkbox" id="layout"></label>
+      <label>走査の並列度<select id="parallel" title="次の走査から適用。上限は利用可能なワーカー数です。">
+        <option value="0">自動調整</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option><option>32</option><option>64</option>
+      </select></label>
       <label>両方のサイズ列を表示<input type="checkbox" id="details"></label>
       <label>マップに空き・差分を含める<input type="checkbox" id="whole"></label>
     </div>
@@ -55,6 +59,7 @@
         <button id="expandLevel" title="次の階層まで展開"><svg><use href="#expand"/></svg>展開</button>
         <button id="collapse" title="ルート直下まで折りたたむ"><svg><use href="#collapseIcon"/></svg>折りたたむ</button>
         <span class="sep"></span><span id="path"></span>
+        <button id="find" disabled title="走査済みのドライブ全体を検索 (Ctrl+F)">名前検索</button>
         <button id="reveal" disabled><svg><use href="#locate"/></svg>Explorer で表示</button>
       </div>
       <div id="driveHead" class="columns headings" hidden>
@@ -73,6 +78,18 @@
       </div>
       <div id="map"></div>
     </section>
+    <dialog id="search" aria-labelledby="searchTitle">
+      <div class="reportTitle"><strong id="searchTitle">名前検索</strong><span id="searchScope"></span><div class="spacer"></div><button id="closeSearch">閉じる</button></div>
+      <div class="searchOptions">
+        <input id="pattern" type="search" maxlength="256" placeholder="ファイル名・フォルダー名" aria-label="検索する名前" autocomplete="off" spellcheck="false">
+        <select id="matchMode" aria-label="一致条件"><option>部分一致</option><option>前方一致</option><option>完全一致</option><option>正規表現</option></select>
+        <select id="matchType" aria-label="検索する種類"><option>すべて</option><option>ファイル</option><option>フォルダー</option></select>
+        <label><input type="checkbox" id="sensitive">大小を区別</label>
+        <label><input type="checkbox" id="foldWidth">全角・半角を同一視</label>
+      </div>
+      <div id="searchStatus" role="status"></div>
+      <div id="matches"></div>
+    </dialog>
     <dialog id="report">
       <div class="reportTitle">容量の照合<div class="spacer"></div><button id="closeReport">閉じる</button></div>
       <div id="accounting"></div>

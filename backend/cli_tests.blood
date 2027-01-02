@@ -1,0 +1,104 @@
+namespace canopy
+
+test "report parses bounded options and rejects ambiguous requests" {
+    let opt = report_options(["report", "D:", "--type", "file", "--sort", "logical", "--depth", "all", "--top", "4", "--threads", "2", "--min-bytes", "4294967296", "--issues", "1", "--layout"])?
+    assert opt.depth == std.u64.MAX && opt.kind == "file" && opt.sort == "logical"
+    assert opt.top == 4 && opt.min_bytes == 4294967296 && opt.threads == 2 && opt.issues == 1 && opt.layout
+    let defaults = report_options(["report", "D"])?
+    assert defaults.top == 20 && defaults.sort == "allocated" && defaults.depth == 1 && !defaults.layout
+    assert (try report_options(["report"])).is_err()
+    assert (try report_options(["report", "C:", "--top", "4", "--top", "2"])).is_err()
+    assert (try report_options(["report", "C:", "--threads", "0"])).is_err()
+    assert (try report_options(["report", "C:", "--min-bytes", "18446744073709551616"])).is_err()
+    assert (try report_options(["report", "C:", "--issues", "129"])).is_err()
+}
+
+test "global top K keeps ties stable without sorting the whole drive" {
+    for k in [0u64, 1u64, 5u64, 64u64, 256u64] {
+        let hits: Vec<Hit> = []
+        let all: Vec<Hit> = []
+        for i in 0..509u64 {
+            let value = Hit { parent: 0, slot: i, depth: 1, bytes: (i * 137) % 19, logical: i % 11, ordinal: i }
+            offer(mut hits, value, k)
+            all.push(value)
+        }
+        all.sort_by { a, b => if better(a,b) { .Less } else if better(b,a) { .Greater } else { .Equal } }
+        hits.sort_by { a, b => if better(a,b) { .Less } else if better(b,a) { .Greater } else { .Equal } }
+        assert hits.len() == k
+        for i in 0..k { assert hits[i].ordinal == all[i].ordinal }
+    }
+}
+
+test "report walks nested names but does not add filtered items to totals again" {
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    let list = Listing {}
+    let scratch = new_scratch()
+    record_entry(mut list, mut scratch, [65u16], DIRECTORY, 0, 0, 0, 0, 0)
+    record_entry(mut list, mut scratch, [66u16], 0, 4, 4096, 0, 0, 0)
+    let seen = file_ids()
+    let pending: Vec<u64> = []
+    let _ = commit_listing(mut tree, 0, list, scratch.rows.view_of(), scratch.names.view_of(), false, mut seen, mut pending)
+    record_direct(mut tree, 1, [67u16], 0, 8000000000, 1024, 0, 0)
+    propagate(mut tree, 1)
+    let opt = Options { root: "C:\\", top: 1 }
+    let (count, hits) = largest(tree, opt)
+    assert count == 2 && hits.len() == 1 && report_row(tree, opt.root, hits[0]).path == "C:\\B"
+    opt.kind = "file"
+    opt.depth = 2
+    opt.sort = "logical"
+    opt.min_bytes = 5
+    let stats = Progress { event: "ready", workers: 1, ntfs: true, preview: [], errors: 1, issues: [Issue {path: "C:\\denied", code: 5}] }
+    let result = report(tree, opt, move stats)
+    assert result.items[0].path == "C:\\A\\C" && result.items[0].depth == 2
+    assert result.items[0].allocatedBytes == 1024 && result.allocatedBytes == 5120
+    assert result.files == 2 && result.dirs == 1 && result.matched == 1
+    assert !result.truncated && result.partial && result.issues.is_empty()
+}
+
+test "find requires one valid pattern, recursive unless restricted" {
+    let opt = report_options(["find", ".", "--type", "dir", "--prefix", "Project"])?
+    assert opt.depth == std.u64.MAX && opt.kind == "dir"
+    assert (try report_options(["find", "."])).is_err()
+    assert (try report_options(["find", ".", "--exact", ""])).is_err()
+    assert (try report_options(["find", ".", "--contains", "a", "--prefix", "b"])).is_err()
+    assert (try report_options(["report", ".", "--exact", "x"])).is_err()
+    assert (try report_options(["find", ".", "--regex", "["])).is_err()
+}
+
+test "name queries fold case and optionally width without changing original text" {
+    let name = std.utf16.utf8_to_utf16("Ａｂｃｶﾞイド📁.TXT")
+    assert matches_name(compile_query("--exact", "abcガイド📁.txt", false, true)?, name)
+    assert !matches_name(compile_query("--prefix", "abc", false, false)?, name)
+    assert !matches_name(compile_query("--prefix", "abc", true, true)?, name)
+    assert matches_name(compile_query("--contains", "ｶﾞイ", true, true)?, name)
+    assert matches_name(compile_query("--regex", "^abcガ.*\\.txt$", false, true)?, name)
+    assert matches_name(compile_query("--contains", "aab", false, false)?, std.utf16.utf8_to_utf16("aaAAb"))
+    assert matches_name(compile_query("--exact", "Σ", false, false)?, std.utf16.utf8_to_utf16("ς"))
+    assert std.utf16.utf16_to_utf8_lossy(name) == "Ａｂｃｶﾞイド📁.TXT"
+}
+
+test "interactive search retains only the latest results, including an empty hidden directory" {
+    let tree = empty_tree()
+    tree.dirs.push(empty_dir())
+    let list = Listing {}
+    let scratch = new_scratch()
+    record_entry(mut list, mut scratch, [65u16], DIRECTORY | 2, 0, 0, 0, 0, 0)
+    record_entry(mut list, mut scratch, [66u16], 0, 4, 4096, 0, 0, 0)
+    let seen = file_ids()
+    let pending: Vec<u64> = []
+    let _ = commit_listing(mut tree, 0, list, scratch.rows.view_of(), scratch.names.view_of(), false, mut seen, mut pending)
+    let cache = SearchCache { hits: [] }
+    let found = search_tree("T", tree, ["q","1","1","2","0","0","0","97"], mut cache)
+    assert found.matched == 1 && found.items[0].path == "T:\\A"
+    assert reveal_hit("T", tree, ["h","1","0"], cache) == "rT:\\A"
+    let next = search_tree("T", tree, ["q","2","2","1","0","0","1","98"], mut cache)
+    assert next.matched == 1 && next.items[0].path == "T:\\B"
+    assert reveal_hit("T", tree, ["h","1","0"], cache) == ""
+    let bad = search_tree("T", tree, ["q","3","2","1","0","0","1","99999"], mut cache)
+    assert !bad.problem.is_empty() && cache.hits.is_empty()
+    let opt = report_options(["find", "T:", "--exact", "B", "--top", "1", "--issues", "1"])?
+    let stats = Progress { event: "ready", workers: 1, ntfs: true, preview: [], errors: 1, issues: [Issue {path: "T:\\denied", code: 5}] }
+    let partial = report(tree, opt, move stats)
+    assert partial.partial && partial.errors == 1 && partial.issues.len() == 1 && partial.matched == 1
+}

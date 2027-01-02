@@ -50,8 +50,10 @@ export function ratio(part: number, total: number) {
 // inferred file. Keep a signed remainder instead of forcing the sum to fit.
 export function account(drive:Volume, stats?:ProgressInfo) {
   const used = Math.max(0,drive.total-drive.free);
-  const reserved = stats?.spaceInfo ? stats.reserved : 0;
-  const pool = stats?.spaceInfo ? stats.pool : 0;
+  // The entire OS breakdown comes from one snapshot, including after refresh.
+  const comparable = drive.spaceScope === 'volume' || drive.spaceScope === 'reported';
+  const reserved = drive.spaceInfo ? drive.reserved : 0;
+  const pool = drive.spaceInfo ? drive.pool : 0;
   const files = stats?.allocated ?? 0;
-  return {used, reserved, pool, files, delta:used-reserved-pool-files};
+  return {used, reserved, pool, files, delta:comparable ? used-reserved-pool-files : undefined};
 }

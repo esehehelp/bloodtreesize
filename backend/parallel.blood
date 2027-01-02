@@ -1,0 +1,80 @@
+namespace canopy
+
+// More concurrent directory reads can hurt on a contended device or across CCDs.
+// Race two widths on *different* batches of real work; a scan never re-reads a
+// folder to tune itself. Supports intermediate widths (12, 24) to hit OS lock sweet spots.
+priv struct Parallelism {
+    limit: u64, best: u64, trial: u64,
+    samples: [u64; 6], step: u64 = 0, cooldown: u64 = 0
+}
+
+priv fn next_wider(w: u64, limit: u64) -> u64 {
+    let target = if w < 4 { w * 2 }
+        else if w < 8 { 8u64 }
+        else if w < 12 { 12u64 }
+        else if w < 16 { 16u64 }
+        else if w < 24 { 24u64 }
+        else if w < 32 { 32u64 }
+        else { w * 2 }
+    std.num.min(target, limit)
+}
+
+priv fn next_narrower(w: u64) -> u64 {
+    if w > 32 { 32u64 }
+    else if w > 24 { 24u64 }
+    else if w > 16 { 16u64 }
+    else if w > 12 { 12u64 }
+    else if w > 8 { 8u64 }
+    else if w > 4 { 4u64 }
+    else if w > 1 { w / 2 }
+    else { 1u64 }
+}
+
+priv fn parallelism(width: u64, pinned: bool) -> Parallelism {
+    let limit = std.num.clamp(width, 1u64, 64u64)
+    let best = if pinned { limit } else { std.num.min(limit, 4u64) }
+    let trial = if pinned || limit == 1 { 0u64 }
+        else if best < limit { next_wider(best, limit) } else { next_narrower(best) }
+    Parallelism { limit, best, trial, samples: [0u64; 6] }
+}
+
+priv fn active_width(p: Parallelism) -> u64 {
+    if p.trial != 0 && p.step % 2 == 1 { p.trial } else { p.best }
+}
+
+priv fn middle(a: u64, b: u64, c: u64) -> u64 {
+    std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
+}
+
+// Ignore tiny or file-dominated windows. Compare median time per unit of
+// work, weighting directory setup like 16 entries. Require a 5% improvement
+// to change width, so one slow folder or clock jitter can't decide the race.
+priv fn observe(mut p: Parallelism, dirs: u64, entries: u64, elapsed_ns: u64) {
+    if dirs < 256 || entries > 64 * dirs { return }
+    if p.cooldown != 0 {
+        p.cooldown -= 1
+        if p.cooldown == 0 {
+            p.trial = if p.best < p.limit { next_wider(p.best, p.limit) } else { next_narrower(p.best) }
+        }
+        return
+    }
+    if p.trial == 0 { return }
+    let i = p.step
+    p.samples[i] = elapsed_ns / (16 * dirs + entries)
+    p.step += 1
+    if p.step != 6 { return }
+    p.step = 0
+    let incumbent = middle(p.samples[0], p.samples[2], p.samples[4])
+    let challenger = middle(p.samples[1], p.samples[3], p.samples[5])
+    let wider = p.trial > p.best
+    if challenger * 100 < incumbent * 95 {
+        p.best = p.trial
+        if wider && p.best < p.limit { p.trial = next_wider(p.best, p.limit); return }
+        if !wider && p.best > 1 { p.trial = next_narrower(p.best); return }
+    } else if wider && p.best > 1 {
+        p.trial = next_narrower(p.best)
+        return
+    }
+    p.trial = 0
+    p.cooldown = 48
+}

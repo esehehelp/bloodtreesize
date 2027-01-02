@@ -59,14 +59,16 @@ export class DirectoryBrowser {
     if (command === 'enter' && item.child && item.folder && !item.link) {
       this.request(item.child, 0, parts);
     } else if (command === 'menu' || command === 'reveal') {
-      // Win32 trims trailing dots/spaces. Never redirect a shell action to
-      // a different file, including a UTF-16 name rendered with replacements.
-      if (parts.slice(1).some(p => !p || /[<>:"/\\|?*\x00-\x1f\uFFFD]|[. ]$/.test(p) ||
-        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p))) throw Error('Unsupported path');
-      const file = path[0] + parts.slice(1).join("\\");
-      if (file.length > 32700) throw Error('Path too long');
+      if (!safeShellParts(parts.slice(1))) throw Error('Unsupported path');
       const verb = command === "reveal" ? 2 : extended ? 1 : 0;
       this.send(`s ${page.id} ${page.offset + index} ${page.order} ${verb}\n`);
     }
   }
+}
+
+// Do not let Win32 redirect an action by trimming a suffix or resolving a
+// device name. The engine independently resolves the actual row from IDs.
+export function safeShellParts(parts:string[]) {
+  return parts.length > 0 && parts.every(p => p && !/[<>:"/\\|?*\x00-\x1f\uFFFD]|[. ]$/.test(p) &&
+    !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p)) && parts.join('\\').length + 3 <= 32700;
 }

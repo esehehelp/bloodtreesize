@@ -1,17 +1,20 @@
 namespace canopy
 
 // A completed directory contributes its direct files once. Parent slots are
-// stable until the first final page is sorted. No second aggregation pass.
-priv fn propagate(mut tree: Vec<Directory>, id: u64) {
-    let delta = tree[id].totals
+// stable even after ranking. No second aggregation pass.
+@overflow(wrap)
+priv fn propagate(mut tree: Tree, id: u64) {
+    let delta = tree.dirs[id].totals
     let current = id
     while current > 0 {
-        let parent = tree[current].parent
-        let slot = tree[current].slot
-        let child = tree[current].totals
-        tree[parent].rows[slot].size = child.size
-        tree[parent].rows[slot].allocated = child.allocated
-        accumulate(mut tree[parent].totals, delta)
+        let parent = tree.dirs[current].parent
+        let slot = tree.dirs[current].slot
+        let child = tree.dirs[current].totals
+        let rc = tree.dirs[parent].row_chunk.to_u64()
+        let ro = tree.dirs[parent].row_off.to_u64() + slot
+        tree.rows.chunks[rc][ro].size = child.size
+        tree.rows.chunks[rc][ro].allocated = child.allocated
+        accumulate(mut tree.dirs[parent].totals, delta)
         current = parent
     }
 }
@@ -22,7 +25,10 @@ priv struct Preview { id: u64, count: u64, items: Vec<Item> }
 @derive(std.Json)
 priv struct Issue { path: str, code: u32 }
 
-priv struct Watch { ids: Vec<u64>, line: std.bytes.Bytes }
+priv struct Watch {
+    ids: Vec<u64>, line: std.bytes.Bytes,
+    volume_id: str, one_shot: bool = false, result: Option<Progress> = .None
+}
 
 priv fn parse_watch(text: str, mut ids: Vec<u64>) {
     if !text.starts_with("w ") { return }
@@ -53,33 +59,62 @@ priv fn read_watch(mut watch: Watch) needs { Win, std.sys.Stdio } fails { std.sy
 
 // Follow a few heavy branches automatically. Explicit user expansions take
 // priority. The bounded preview never sorts the live tree in place.
-priv fn preview(tree: Vec<Directory>, watched: Vec<u64>) -> Vec<Preview> {
+priv fn preview(tree: Tree, watched: Vec<u64>) -> Vec<Preview> {
     let wanted: Vec<u64> = [0u64]
     for id in watched {
-        if id < tree.len() && !wanted.contains(id) { wanted.push(id) }
+        if id < tree.dirs.len() && !wanted.contains(id) { wanted.push(id) }
     }
     let frames: Vec<Preview> = []
     let pos = 0u64
     while pos < wanted.len() {
         let id = wanted[pos]
         pos += 1
-        if !tree[id].listed { continue }
-        let count = tree[id].rows.len()
+        let dir = tree.dirs[id]
+        if !dir.listed { continue }
+        let count = dir.row_len.to_u64()
         let limit = if id == 0 { 256u64 } else { 64u64 }
-        let items: Vec<Item> = []
+        let take = std.num.min(limit, count)
+        let items: Vec<Item> = Vec.with_capacity(take)
         let heaviest = 0u64
         let target = 0u64
-        for i in 0..std.num.min(limit, count) {
-            let row = tree[id].rows[i]
-            let child = row.child.to_u64()
-            if child == 0 {
-                items.push(item(tree[id], row, Totals {}, 0))
-            } else {
-                items.push(item(tree[id], row, tree[child].totals, tree[child].error))
-                if tree[child].listed && row.allocated >= heaviest && !wanted.contains(child) {
-                    heaviest = row.allocated
-                    target = child
+        if dir.first_span == 0 {
+            let rows = dir_rows(tree, id)
+            for i in 0..take {
+                let row = rows[i]
+                let child = child_id(row)
+                if child == 0 {
+                    items.push(item(tree, dir.estimated, row, Totals {}, 0))
+                } else {
+                    items.push(item(tree, dir.estimated, row, tree.dirs[child].totals, tree.dirs[child].error))
+                    if tree.dirs[child].listed && row.allocated >= heaviest && !wanted.contains(child) {
+                        heaviest = row.allocated
+                        target = child
+                    }
                 }
+            }
+        } else {
+            let rem = take
+            let sp = dir.first_span.to_u64()
+            while sp != 0 && rem > 0 {
+                let span = tree.spans[sp]
+                let chunk = tree.rows.chunks[span.chunk.to_u64()].view_of()
+                let off = span.off.to_u64()
+                let n = std.num.min(rem, span.len.to_u64())
+                for i in 0..n {
+                    let row = chunk[off + i]
+                    let child = child_id(row)
+                    if child == 0 {
+                        items.push(item(tree, dir.estimated, row, Totals {}, 0))
+                    } else {
+                        items.push(item(tree, dir.estimated, row, tree.dirs[child].totals, tree.dirs[child].error))
+                        if tree.dirs[child].listed && row.allocated >= heaviest && !wanted.contains(child) {
+                            heaviest = row.allocated
+                            target = child
+                        }
+                    }
+                }
+                rem -= n
+                sp = span.next.to_u64()
             }
         }
         frames.push(Preview { id, count, items })

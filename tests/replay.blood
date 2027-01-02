@@ -1,0 +1,30 @@
+// Only compiled into the disposable CI replay binary. Replace the two OS
+// entry points, not the parser, tree builder, live snapshots or page code.
+namespace canopy
+
+priv shareable extern service LayoutApi {
+    fn read(handle: u64, @ptr mut data: [u16], bytes: u32, mut got: u32, ov: Option<std.ffi.Ptr<u8>>) -> i32 = "ReadFile"
+}
+
+priv fn open_layout(letter: str, mut root_id: u64, mut failure: u32) -> u64 needs { Win, LayoutApi } {
+    if letter != "T" { failure = 50; return 0 }
+    root_id = 0x5000000000005
+    let path = std.utf16.utf8_to_utf16("Z:\\tmp\\layout.bin")
+    path.push(0)
+    let h = Win.open(path, 0x80000000, 7, .None, 3, 0, 0)
+    if h == std.u64.MAX { failure = Win.error(); return 0 }
+    h
+}
+
+priv fn next_layout(h: u64, first: bool, mut buffer: [u16], mut returned: u32) -> u32 needs { Win, LayoutApi } {
+    let size = [0u16; 2]
+    let got = 0u32
+    if LayoutApi.read(h, mut size, 4, mut got, .None) == 0 { return Win.error() }
+    if got != 4 { return 13 }
+    let bytes = word32(size, 0)
+    if bytes == 0 && !first { return 38 }
+    if bytes == 0 || bytes.to_u64() > buffer.len() * 2 { return 13 }
+    if LayoutApi.read(h, mut buffer, bytes, mut returned, .None) == 0 { return Win.error() }
+    if returned != bytes { return 13 }
+    0
+}

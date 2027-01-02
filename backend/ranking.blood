@@ -1,0 +1,152 @@
+namespace canopy
+
+// The scan arena is never permuted. For each directory actually viewed,
+// keep compact 16-byte (primary_key, slot) records in a 4-ary max-heap in
+// the front and extracted top-K results in descending order from the back.
+// Four 16-byte children fit in a single 64-byte cache line, halving tree height
+// and avoiding random touches into 40-byte Entry records except on tie-breaks.
+@derive(Copy)
+priv struct RankItem { key: u64, slot: u32 }
+
+priv struct Ranking { order: u64, left: u64, items: Vec<RankItem> }
+
+@inline(always)
+priv fn ahead_alloc(rows: [Entry], a: RankItem, b: RankItem) -> bool {
+    if a.key != b.key { return a.key > b.key }
+    let sa = rows[a.slot.to_u64()].size
+    let sb = rows[b.slot.to_u64()].size
+    if sa != sb { return sa > sb }
+    a.slot < b.slot
+}
+
+@inline(always)
+priv fn ahead_size(a: RankItem, b: RankItem) -> bool {
+    if a.key != b.key { return a.key > b.key }
+    a.slot < b.slot
+}
+
+@overflow(wrap)
+priv fn sift_alloc(mut heap: [RankItem], rows: [Entry], root: u64) {
+    let n = heap.len()
+    let value = heap[root]
+    let i = root
+    loop {
+        let c0 = (i << 2) + 1
+        if c0 >= n { break }
+        let best = c0
+        let best_v = heap[c0]
+        let c1 = c0 + 1
+        if c1 < n {
+            let v1 = heap[c1]
+            if ahead_alloc(rows, v1, best_v) { best = c1; best_v = v1 }
+            let c2 = c0 + 2
+            if c2 < n {
+                let v2 = heap[c2]
+                if ahead_alloc(rows, v2, best_v) { best = c2; best_v = v2 }
+                let c3 = c0 + 3
+                if c3 < n {
+                    let v3 = heap[c3]
+                    if ahead_alloc(rows, v3, best_v) { best = c3; best_v = v3 }
+                }
+            }
+        }
+        if !ahead_alloc(rows, best_v, value) { break }
+        heap[i] = best_v
+        i = best
+    }
+    heap[i] = value
+}
+
+@overflow(wrap)
+priv fn sift_size(mut heap: [RankItem], root: u64) {
+    let n = heap.len()
+    let value = heap[root]
+    let i = root
+    loop {
+        let c0 = (i << 2) + 1
+        if c0 >= n { break }
+        let best = c0
+        let best_v = heap[c0]
+        let c1 = c0 + 1
+        if c1 < n {
+            let v1 = heap[c1]
+            if ahead_size(v1, best_v) { best = c1; best_v = v1 }
+            let c2 = c0 + 2
+            if c2 < n {
+                let v2 = heap[c2]
+                if ahead_size(v2, best_v) { best = c2; best_v = v2 }
+                let c3 = c0 + 3
+                if c3 < n {
+                    let v3 = heap[c3]
+                    if ahead_size(v3, best_v) { best = c3; best_v = v3 }
+                }
+            }
+        }
+        if !ahead_size(best_v, value) { break }
+        heap[i] = best_v
+        i = best
+    }
+    heap[i] = value
+}
+
+@overflow(wrap)
+priv fn rank_to(mut ranking: Ranking, rows: [Entry], order: u64, end: u64) {
+    let n = rows.len()
+    if ranking.order != order {
+        ranking.order = order
+        ranking.left = n
+        ranking.items.clear()
+        ranking.items.reserve(n)
+        if order == 0 {
+            for i in 0..n { ranking.items.push(RankItem { key: rows[i].allocated, slot: i.to_u32() }) }
+            if n > 1 {
+                let root = (n - 2) >> 2
+                loop {
+                    sift_alloc(mut ranking.items, rows, root)
+                    if root == 0 { break }
+                    root -= 1
+                }
+            }
+        } else {
+            for i in 0..n { ranking.items.push(RankItem { key: rows[i].size, slot: i.to_u32() }) }
+            if n > 1 {
+                let root = (n - 2) >> 2
+                loop {
+                    sift_size(mut ranking.items, root)
+                    if root == 0 { break }
+                    root -= 1
+                }
+            }
+        }
+    }
+    let items = ranking.items.slice_mut(0, n)
+    if order == 0 {
+        while ranking.left > n - end {
+            ranking.left -= 1
+            let high = ranking.left
+            if high > 0 {
+                items.swap(0, high)
+                sift_alloc(mut items[0..high], rows, 0)
+            }
+        }
+    } else {
+        while ranking.left > n - end {
+            ranking.left -= 1
+            let high = ranking.left
+            if high > 0 {
+                items.swap(0, high)
+                sift_size(mut items[0..high], 0)
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn ranked_count(rank: Ranking) -> u64 {
+    rank.items.len() - rank.left
+}
+
+@inline(always)
+priv fn ranked_slot(rank: Ranking, index: u64) -> u64 {
+    rank.items[rank.items.len() - 1 - index].slot.to_u64()
+}

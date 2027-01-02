@@ -3,15 +3,39 @@ namespace canopy
 priv const DIRECTORY: u32 = 0x10
 priv const REPARSE: u32 = 0x400
 
+// Directories need a child ID, files need an NTFS identity, never both.
+// Keep the hot record to 40 bytes, including the three exceptional flags.
+priv const LINK: u8 = 1
+priv const PROBE: u8 = 2
+priv const DUPLICATE: u8 = 4
+
+priv const NAME_SHIFT: u64 = 16
+priv const NAME_CHUNK: u64 = 65536
+priv const ROW_CHUNK: u64 = 4096
+
+// Worker-side relative NtOpenFile DFS & wide-parent chunking limits.
+priv const SUBTREE_BUDGET: u64 = 72
+priv const SUBTREE_ENTRY_BUDGET: u64 = 4096
+priv const MAX_DFS_DEPTH: u64 = 16
+priv const WIDE_CHILDREN: u64 = 16
+priv const CHUNK_CHILDREN_SMALL: u64 = 2
+priv const CHUNK_CHILDREN_LARGE: u64 = 16
+priv const MAX_SHARED_HANDLES: u64 = 256
+
 @derive(Copy)
 priv struct Entry {
     size: u64, allocated: u64, modified: u64, key: u64,
-    start: u32, child: u32 = 0, length: u16, folder: bool, link: bool, probe: bool, duplicate: bool = false
+    start: u32, length: u16, folder: bool, flags: u8
 }
+
+@inline(always)
+priv fn child_id(row: Entry) -> u64 { if row.folder { row.key } else { 0 } }
 
 @derive(Copy)
 priv struct Totals { size: u64 = 0, allocated: u64 = 0, files: u64 = 0, dirs: u64 = 0, errors: u64 = 0, estimates: u64 = 0 }
 
+@inline(always)
+@overflow(wrap)
 priv fn accumulate(mut dst: Totals, src: Totals) {
     dst.size += src.size
     dst.allocated += src.allocated
@@ -21,106 +45,838 @@ priv fn accumulate(mut dst: Totals, src: Totals) {
     dst.estimates += src.estimates
 }
 
+// Chunked UTF-16 name arena: 128 KiB chunks addressed via (chunk << 16) | off.
+// Eliminates per-directory Vec<u16> allocations and resizing overhead.
+priv struct NamePool { chunks: Vec<Vec<u16>> }
+
+priv fn name_pool() -> NamePool { NamePool { chunks: [] } }
+
+@cold
+priv fn grow_name_chunk(mut pool: NamePool) {
+    pool.chunks.push(Vec.with_capacity<u16>(NAME_CHUNK))
+}
+
+@inline
+@overflow(wrap)
+priv fn push_name(mut pool: NamePool, name: [u16]) -> u32 {
+    let n = name.len()
+    if pool.chunks.is_empty() || pool.chunks[pool.chunks.len() - 1].len() + n > NAME_CHUNK {
+        grow_name_chunk(mut pool)
+    }
+    let c = pool.chunks.len() - 1
+    let off = pool.chunks[c].len()
+    append_units(mut pool.chunks[c], name)
+    ((c << NAME_SHIFT) | off).to_u32()
+}
+
+// Bulk-copy an entire directory's UTF-16 names in one memcpy when it fits a chunk.
+@inline
+@overflow(wrap)
+priv fn append_names_block(mut pool: NamePool, src: [u16]) -> (bool, u32) {
+    let n = src.len()
+    if n == 0 { return (true, 0u32) }
+    if n > NAME_CHUNK { return (false, 0u32) }
+    if pool.chunks.is_empty() || pool.chunks[pool.chunks.len() - 1].len() + n > NAME_CHUNK {
+        grow_name_chunk(mut pool)
+    }
+    let c = pool.chunks.len() - 1
+    let off = pool.chunks[c].len()
+    append_units(mut pool.chunks[c], src)
+    (true, ((c << NAME_SHIFT) | off).to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn name_slice(pool: NamePool, start: u32, length: u16) -> [u16] {
+    let c = (start >> 16).to_u64()
+    let o = (start & 65535).to_u64()
+    pool.chunks[c].view_of()[o..o + length.to_u64()]
+}
+
+// Chunked Entry arena: standard 160 KiB chunks for ordinary directories and
+// dedicated chunks for huge directories (> 4096 entries). Zero realloc waste.
+priv struct RowPool { chunks: Vec<Vec<Entry>>, tail: u64 = std.u64.MAX, empty: Vec<Entry> }
+
+priv fn row_pool() -> RowPool { RowPool { chunks: [], tail: std.u64.MAX, empty: [] } }
+
+@cold
+priv fn grow_row_chunk(mut pool: RowPool) {
+    pool.tail = pool.chunks.len()
+    pool.chunks.push(Vec.with_capacity<Entry>(ROW_CHUNK))
+}
+
+@inline
+@overflow(wrap)
+priv fn push_row(mut pool: RowPool, row: Entry) -> (u32, u32) {
+    if pool.tail == std.u64.MAX || pool.chunks[pool.tail].len() >= ROW_CHUNK {
+        grow_row_chunk(mut pool)
+    }
+    let c = pool.tail
+    let off = pool.chunks[c].len()
+    pool.chunks[c].push(row)
+    (c.to_u32(), off.to_u32())
+}
+
+@inline
+@overflow(wrap)
+priv fn append_entries(mut dst: Vec<Entry>, src: [Entry]) {
+    let at = dst.len()
+    dst.items.reserve(src.len())
+    dst.items.copy_from_slice(at, src, 0, src.len())
+}
+
+@inline
+@overflow(wrap)
+priv fn append_rows(mut pool: RowPool, src: [Entry]) -> (u32, u32) {
+    let n = src.len()
+    if n == 0 { return (0u32, 0u32) }
+    if n > ROW_CHUNK {
+        let big: Vec<Entry> = Vec.with_capacity(n)
+        append_entries(mut big, src)
+        let c = pool.chunks.len()
+        pool.chunks.push(move big)
+        return (c.to_u32(), 0u32)
+    }
+    if pool.tail == std.u64.MAX || pool.chunks[pool.tail].len() + n > ROW_CHUNK {
+        grow_row_chunk(mut pool)
+    }
+    let c = pool.tail
+    let off = pool.chunks[c].len()
+    append_entries(mut pool.chunks[c], src)
+    (c.to_u32(), off.to_u32())
+}
+
+@derive(Copy)
+priv struct RunSpan { next: u32, chunk: u32, off: u32, len: u32 }
+
 priv struct Directory {
     parent: u64 = 0, slot: u64 = 0, listed: bool = false,
-    names: Vec<u16>, rows: Vec<Entry>, totals: Totals,
-    links: u64 = 0, error: u32 = 0, order: u64 = 99,
+    path_len: u64 = 8, has_folders: bool = false,
+    row_chunk: u32 = 0, row_off: u32 = 0, row_len: u32 = 0,
+    first_span: u32 = 0, last_span: u32 = 0,
+    totals: Totals = Totals {},
+    links: u64 = 0, error: u32 = 0, rank: u64 = std.u64.MAX,
     estimated: bool = false, no_ids: bool = false, needs_probe: bool = false,
     cloud: u64 = 0, recovered: u64 = 0
 }
 
-priv fn empty_dir() -> Directory { Directory { names: [], rows: [], totals: Totals {} } }
+priv fn empty_dir() -> Directory { Directory {} }
 
+priv struct Tree {
+    dirs: Vec<Directory>,
+    rows: RowPool,
+    names: NamePool,
+    spans: Vec<RunSpan>
+}
+
+priv fn empty_tree() -> Tree {
+    Tree { dirs: [], rows: row_pool(), names: name_pool(), spans: [RunSpan { next: 0, chunk: 0, off: 0, len: 0 }] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dir_rows(tree: Tree, id: u64) -> [Entry] {
+    if tree.dirs[id].row_len == 0 { return tree.rows.empty.view_of() }
+    let rc = tree.dirs[id].row_chunk.to_u64()
+    let off = tree.dirs[id].row_off.to_u64()
+    let len = tree.dirs[id].row_len.to_u64()
+    tree.rows.chunks[rc].view_of()[off..off + len]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dir_row(tree: Tree, id: u64, slot: u64) -> Entry {
+    let rc = tree.dirs[id].row_chunk.to_u64()
+    let off = tree.dirs[id].row_off.to_u64()
+    tree.rows.chunks[rc][off + slot]
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn append_units(mut dst: Vec<u16>, src: [u16]) {
     let at = dst.len()
     dst.items.reserve(src.len())
     dst.items.copy_from_slice(at, src, 0, src.len())
 }
 
+// Per-directory listing metadata written by workers into reusable scratch.
+priv struct Listing {
+    row_start: u32 = 0, row_len: u32 = 0,
+    name_start: u32 = 0, name_len: u32 = 0,
+    totals: Totals = Totals {},
+    links: u64 = 0, error: u32 = 0,
+    has_folders: bool = false, estimated: bool = false, no_ids: bool = false, needs_probe: bool = false,
+    cloud: u64 = 0, recovered: u64 = 0
+}
+
+priv struct Scratch {
+    rows: Vec<Entry>,
+    names: Vec<u16>
+}
+
+priv fn new_scratch() -> Scratch { Scratch { rows: [], names: [] } }
+
 // Store UTF-16 once per name; no conversion or full path for ordinary files.
-priv fn record(mut dir: Directory, name: [u16], attrs: u32, size: u64, allocated: u64, modified: u64, key: u64) {
+// Use EaSize / dwReserved0 as ReparseTag when present to skip probing non-cloud links.
+@inline
+@overflow(wrap)
+priv fn record_entry(mut list: Listing, mut sc: Scratch, name: [u16], attrs: u32, size: u64, allocated: u64, modified: u64, key: u64, reparse_tag: u32) {
     if name.len() == 0 || (name[0] == 46 && (name.len() == 1 || (name.len() == 2 && name[1] == 46))) { return }
     let folder = (attrs & DIRECTORY) != 0
     let link = (attrs & REPARSE) != 0
     // Recheck only local, unexpectedly unallocated large files and reparse
-    // directories. Offline/recall placeholders are explicitly left alone.
-    let probe = (attrs & 0x00441000) == 0 && ((folder && link) ||
-        (!folder && !link && size >= 65536 && allocated == 0 && (attrs & 0xa00) == 0))
-    if probe { dir.needs_probe = true }
+    // directories whose tag is unknown or matches a cloud provider.
+    let probe = (attrs & 0x00441000) == 0 && (
+        (folder && link && (reparse_tag == 0 || cloud_tag(reparse_tag))) ||
+        (!folder && !link && size >= 65536 && allocated == 0 && (attrs & 0xa00) == 0)
+    )
+    if probe { list.needs_probe = true }
     if !folder {
-        dir.totals.files += 1
-        dir.totals.size += size
-        dir.totals.allocated += allocated
-    } else if link { dir.links += 1 }
-    dir.rows.push(Entry {
-        start: dir.names.len().to_u32(), length: name.len().to_u16(), folder, link, key, modified, probe,
+        list.totals.files += 1
+        list.totals.size += size
+        list.totals.allocated += allocated
+    } else if link { list.links += 1 } else { list.has_folders = true }
+    let flags = (if link { LINK } else { 0u8 }) | (if probe { PROBE } else { 0u8 })
+    let rel_name = (sc.names.len() - list.name_start.to_u64()).to_u32()
+    sc.rows.push(Entry {
+        start: rel_name, length: name.len().to_u16(), folder, flags, modified,
+        key: if folder { 0 } else { key },
         size: if folder { 0 } else { size }, allocated: if folder { 0 } else { allocated }
     })
-    append_units(mut dir.names, name)
+    append_units(mut sc.names, name)
+    list.row_len += 1
+    list.name_len += name.len().to_u32()
 }
 
-// One file identity may occur under many names. Count all names for logical
-// size, but charge allocation to just the first name in traversal order.
-priv fn unique_bytes(mut dir: Directory, mut seen: Set<u64>) -> u64 {
-    let duplicates = 0u64
-    for row in mut dir.rows {
-        if row.folder || row.allocated == 0 || row.key == 0 || row.key == std.u64.MAX { continue }
-        if !seen.insert(row.key) {
-            dir.totals.allocated -= row.allocated
-            row.allocated = 0
-            row.duplicate = true
-            duplicates += 1
-        }
+// Helper for direct tree insertion (used by unit tests).
+priv fn record_direct(mut tree: Tree, id: u64, name: [u16], attrs: u32, size: u64, allocated: u64, modified: u64, key: u64) {
+    if name.len() == 0 || (name[0] == 46 && (name.len() == 1 || (name.len() == 2 && name[1] == 46))) { return }
+    let folder = (attrs & DIRECTORY) != 0
+    let link = (attrs & REPARSE) != 0
+    let probe = (attrs & 0x00441000) == 0 && ((folder && link) ||
+        (!folder && !link && size >= 65536 && allocated == 0 && (attrs & 0xa00) == 0))
+    if probe { tree.dirs[id].needs_probe = true }
+    if !folder {
+        tree.dirs[id].totals.files += 1
+        tree.dirs[id].totals.size += size
+        tree.dirs[id].totals.allocated += allocated
+    } else if link { tree.dirs[id].links += 1 } else { tree.dirs[id].has_folders = true }
+    let flags = (if link { LINK } else { 0u8 }) | (if probe { PROBE } else { 0u8 })
+    let start = push_name(mut tree.names, name)
+    let entry = Entry {
+        start, length: name.len().to_u16(), folder, flags, modified,
+        key: if folder { 0 } else { key },
+        size: if folder { 0 } else { size }, allocated: if folder { 0 } else { allocated }
     }
-    duplicates
-}
-
-priv struct Job { id: u64, path: Vec<u16>, listing: Directory }
-priv struct Tile { jobs: Vec<Job>, buffer: Vec<u16>, ids: bool }
-
-// The work-stealing pool reuses these buffers for the lifetime of the scan.
-priv fn read_tiles(_chunk: u64, mut batch: [Tile]) needs { Win } {
-    for tile in mut batch {
-        let buffer = std.mem.take(mut tile.buffer)
-        let ids = tile.ids
-        for job in mut tile.jobs {
-            let listing = empty_dir()
-            enumerate(mut listing, job.path, mut buffer, ids)
-            check_exceptions(mut listing, job.path)
-            job.listing = move listing
-        }
-        tile.buffer = move buffer
+    let (c, o) = push_row(mut tree.rows, entry)
+    if tree.dirs[id].row_len == 0 {
+        tree.dirs[id].row_chunk = c
+        tree.dirs[id].row_off = o
+        tree.dirs[id].row_len = 1
+    } else {
+        tree.dirs[id].row_len += 1
     }
 }
 
-priv fn child_path(base: Vec<u16>, dir: Directory, row: Entry) -> Vec<u16> {
-    let start = row.start.to_u64()
-    let length = row.length.to_u64()
+priv fn child_path_slice(base: [u16], name: [u16]) -> Vec<u16> {
+    let length = name.len()
     let path: Vec<u16> = Vec.with_capacity(base.len() + length + 1)
-    append_units(mut path, base.view_of()[0..base.len() - 1])
+    append_units(mut path, base[0..base.len() - 1])
     if path[path.len() - 1] != 92 { path.push(92) }
-    append_units(mut path, dir.names.view_of()[start..start + length])
+    append_units(mut path, name)
     path.push(0)
     path
 }
 
-priv fn schedule_children(mut dir: Directory, parent: u64, base: Vec<u16>, mut todo: Vec<Job>, mut tree: Vec<Directory>) {
-    for i in 0..dir.rows.len() {
-        let row = dir.rows[i]
-        if !row.folder || row.link { continue }
-        let id = tree.len()
-        let path = child_path(base, dir, row)
-        dir.rows[i].child = id.to_u32()
-        let child = empty_dir()
-        child.parent = parent
-        child.slot = i
-        tree.push(move child)
-        todo.push(Job { id, path, listing: empty_dir() })
+// Materialise a verbatim Win32 path (with trailing NUL) in a reusable buffer.
+@overflow(wrap)
+priv fn fill_path(mut path: [u16], tree: Tree, root: Vec<u16>, id: u64, sibling: bool) {
+    let end = path.len() - 1
+    path[end] = 0
+    let at = id
+    while at != 0 {
+        let parent = tree.dirs[at].parent
+        let row = dir_row(tree, parent, tree.dirs[at].slot)
+        let len = row.length.to_u64()
+        let _ = std.slice.copy_from(mut path[end - len..end], name_slice(tree.names, row.start, row.length))
+        if sibling { return }
+        end -= len
+        if parent != 0 { end -= 1; path[end] = 92 }
+        at = parent
+    }
+    let _ = std.slice.copy_from(mut path[0..end], root.view_of()[0..root.len() - 1])
+}
+
+priv fn full_path(tree: Tree, root: Vec<u16>, id: u64) -> Vec<u16> {
+    let path = Vec.filled<u16>(tree.dirs[id].path_len, 0)
+    fill_path(mut path, tree, root, id, false)
+    path
+}
+
+// Bulk copy names for a huge directory (> NAME_CHUNK u16 units) in chunk-sized runs
+// instead of per-entry push_name calls.
+@overflow(wrap)
+priv fn relocate_huge_names(mut pool: NamePool, mut dst_rows: [Entry], tile_names: [u16], n0: u64) {
+    let i = 0u64
+    let rn = dst_rows.len()
+    while i < rn {
+        let run_start = dst_rows[i].start.to_u64()
+        let j = i
+        let run_end = run_start
+        while j < rn {
+            let next_end = dst_rows[j].start.to_u64() + dst_rows[j].length.to_u64()
+            if next_end - run_start > NAME_CHUNK { break }
+            run_end = next_end
+            j += 1
+        }
+        let (_, tag) = append_names_block(mut pool, tile_names[n0 + run_start..n0 + run_end])
+        let base_off = run_start.to_u32()
+        for k in i..j {
+            dst_rows[k].start = tag + (dst_rows[k].start - base_off)
+        }
+        i = j
     }
 }
 
+// Commit a worker's completed listing into the arena, deduplicate file IDs,
+// relocate name offsets into NamePool, and register non-link child directories.
+@overflow(wrap)
+priv fn commit_listing_with_dups(
+    mut tree: Tree, id: u64, listing: Listing,
+    tile_rows: [Entry], tile_names: [u16],
+    ntfs: bool, mut seen: FileIds, mut dup_alloc: FrnMap, mut dup_bloom: [u64],
+    collect_children: bool, mut children_out: Vec<u64>
+) -> u64 {
+    let r0 = listing.row_start.to_u64()
+    let rn = listing.row_len.to_u64()
+    let n0 = listing.name_start.to_u64()
+    let nn = listing.name_len.to_u64()
+    let totals = listing.totals
+    let (rc, ro) = append_rows(mut tree.rows, tile_rows[r0..r0 + rn])
+    let duplicates = 0u64
+    if rn > 0 {
+        let dst_rows = tree.rows.chunks[rc.to_u64()].slice_mut(ro.to_u64(), ro.to_u64() + rn)
+        let (bulk_ok, name_tag) = append_names_block(mut tree.names, tile_names[n0..n0 + nn])
+        if !bulk_ok { relocate_huge_names(mut tree.names, mut dst_rows, tile_names, n0) }
+        let parent_path_len = tree.dirs[id].path_len
+        let sep = if id == 0 { 0u64 } else { 1u64 }
+        let schedule = listing.has_folders || listing.cloud != 0
+        for i in 0..rn {
+            if bulk_ok { dst_rows[i].start += name_tag }
+            if dst_rows[i].folder {
+                if schedule && (dst_rows[i].flags & LINK) == 0 {
+                    let cid = tree.dirs.len()
+                    dst_rows[i].key = cid
+                    let child = empty_dir()
+                    child.parent = id
+                    child.slot = i
+                    child.path_len = parent_path_len + dst_rows[i].length.to_u64() + sep
+                    tree.dirs.push(move child)
+                    if collect_children { children_out.push(cid) }
+                }
+            } else if ntfs && dst_rows[i].allocated != 0 && dst_rows[i].key != 0 && dst_rows[i].key != std.u64.MAX {
+                let key = dst_rows[i].key
+                if !first_id(mut seen, key) {
+                    let alloc = dst_rows[i].allocated
+                    frn_insert(mut dup_alloc, key, alloc)
+                    let bh = (key ^ (key >> 17)) & 4095
+                    dup_bloom[bh >> 6] = dup_bloom[bh >> 6] | (1u64 << (bh & 63))
+                    totals.allocated -= alloc
+                    dst_rows[i].allocated = 0
+                    dst_rows[i].flags = dst_rows[i].flags | DUPLICATE
+                    duplicates += 1
+                }
+            }
+        }
+    }
+    tree.dirs[id].listed = true
+    tree.dirs[id].has_folders = listing.has_folders
+    tree.dirs[id].row_chunk = rc
+    tree.dirs[id].row_off = ro
+    tree.dirs[id].row_len = rn.to_u32()
+    tree.dirs[id].totals = totals
+    tree.dirs[id].links = listing.links
+    tree.dirs[id].error = listing.error
+    tree.dirs[id].estimated = listing.estimated
+    tree.dirs[id].no_ids = listing.no_ids
+    tree.dirs[id].needs_probe = listing.needs_probe
+    tree.dirs[id].cloud = listing.cloud
+    tree.dirs[id].recovered = listing.recovered
+    if listing.estimated { tree.dirs[id].totals.estimates = 1 }
+    if listing.error != 0 { tree.dirs[id].totals.errors = 1 }
+    duplicates
+}
+
+// Convenience wrapper used by unit tests.
+priv fn commit_listing(mut tree: Tree, id: u64, listing: Listing, tile_rows: [Entry], tile_names: [u16], ntfs: bool, mut seen: FileIds, mut children_out: Vec<u64>) -> u64 {
+    let dup_alloc = frn_map()
+    let dup_bloom = [0u64; 64]
+    commit_listing_with_dups(mut tree, id, listing, tile_rows, tile_names, ntfs, mut seen, mut dup_alloc, mut dup_bloom, true, mut children_out)
+}
+
+// Deterministic post-pass when hard links exist: re-attribute duplicated FileIds
+// strictly in canonical DFS pre-order so attribution is invariant to concurrency.
+// Skips zero-allocated non-duplicate files in O(1), uses an L1 bloom filter for
+// small duplicate counts, and marks visited entries in-place inside dup_alloc.
+@overflow(wrap)
+priv fn canonicalize_duplicates(mut tree: Tree, mut dup_alloc: FrnMap, dup_bloom: [u64], use_bloom: bool) {
+    let other_seen: Set<u64> = Set.new()
+    let has_pages = !dup_alloc.pages.is_empty()
+    let has_other = !dup_alloc.other.is_empty()
+    let stack: Vec<u64> = [0u64]
+    let child_buf: Vec<u64> = []
+    while !stack.is_empty() {
+        let id = stack.items.pop()
+        let rn = tree.dirs[id].row_len.to_u64()
+        if rn == 0 { continue }
+        let rc = tree.dirs[id].row_chunk.to_u64()
+        let ro = tree.dirs[id].row_off.to_u64()
+        let add_alloc = 0u64
+        let sub_alloc = 0u64
+        child_buf.clear()
+        let rows = tree.rows.chunks[rc].slice_mut(ro, ro + rn)
+        for i in 0..rn {
+            if rows[i].folder {
+                let cid = rows[i].key
+                if cid != 0 { child_buf.push(cid) }
+                continue
+            }
+            let flags = rows[i].flags
+            let was_dup = (flags & DUPLICATE) != 0
+            let alloc = rows[i].allocated
+            if alloc == 0 && !was_dup { continue }
+            let key = rows[i].key
+            if key == 0 || key == std.u64.MAX { continue }
+            if use_bloom {
+                let bh = (key ^ (key >> 17)) & 4095
+                if (dup_bloom[bh >> 6] & (1u64 << (bh & 63))) == 0 { continue }
+            }
+            let (visit, orig) = frn_visit_dup(mut dup_alloc, mut other_seen, key, has_pages, has_other)
+            if visit == 0 { continue }
+            if visit == 1 && was_dup {
+                rows[i].flags = flags & (255u8 - DUPLICATE)
+                rows[i].allocated = orig
+                add_alloc += orig
+            } else if visit == 2 && !was_dup && alloc != 0 {
+                sub_alloc += alloc
+                rows[i].allocated = 0
+                rows[i].flags = flags | DUPLICATE
+            }
+        }
+        // Push children in reverse so stack pops them in ascending slot order (DFS pre-order).
+        while !child_buf.is_empty() { stack.push(child_buf.items.pop()) }
+        if add_alloc != sub_alloc {
+            let cur = id
+            loop {
+                tree.dirs[cur].totals.allocated = tree.dirs[cur].totals.allocated + add_alloc - sub_alloc
+                if cur == 0 { break }
+                let p = tree.dirs[cur].parent
+                let slot = tree.dirs[cur].slot
+                let prc = tree.dirs[p].row_chunk.to_u64()
+                let pro = tree.dirs[p].row_off.to_u64() + slot
+                tree.rows.chunks[prc][pro].allocated = tree.dirs[cur].totals.allocated
+                cur = p
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Continuous LIFO work-stealing scanner with relative NtOpenFile DFS
+// ============================================================================
+
+// Shared open parent HANDLE for wide directories (> 16 subdirectories).
+// Reference-counted across child chunks; the last worker closes it in parallel.
+priv struct ParentHandle {
+    handle: u64,
+    refs: std.sync.Atomic<u64>,
+    base_path: Vec<u16> // "\\?\C:\...\Parent" WITHOUT trailing NUL
+}
+
+priv fn release_parent(move sh: std.sync.Shared<ParentHandle>, active_handles: std.sync.Shared<std.sync.Atomic<u64>>) needs { Win } {
+    let close_h = sh.with(|p: ParentHandle| -> u64 {
+        if p.refs.fetch_sub(1, std.sync.Ordering.AcqRel) == 1 { p.handle } else { 0u64 }
+    })
+    if close_h != 0 {
+        let _ = Win.nt_close(close_h)
+        let _ = active_handles.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_sub(1, std.sync.Ordering.Relaxed) })
+    }
+    std.sync.Shared.release(move sh)
+}
+
+@derive(Copy)
+priv struct ChildTask { id: u64, name_start: u32, name_len: u16 }
+
+priv struct WorkItem {
+    parent: Option<std.sync.Shared<ParentHandle>>,
+    names: Vec<u16>,
+    items: Vec<ChildTask>
+}
+
+// Priority LIFO queue: relative-handle chunks drain first so parent handles close ASAP,
+// keeping process handle table tiny and minimizing kernel ObpCloseHandle contention.
+priv struct WorkQueue {
+    rel: Vec<WorkItem>,
+    full: Vec<WorkItem>,
+    closed: bool = false
+}
+
+priv fn push_work_batch(q: std.sync.Shared<std.sync.Mutex<WorkQueue>>, ready: std.sync.Semaphore, move batch: Vec<WorkItem>, is_rel: bool) {
+    let n = batch.len()
+    std.sync.Shared.with_mutex(q) { mut wq =>
+        if is_rel {
+            wq.rel.reserve(n)
+            std.Vec.drain_with(move batch) { move item => wq.rel.push_linear(move item) }
+        } else {
+            wq.full.reserve(n)
+            std.Vec.drain_with(move batch) { move item => wq.full.push_linear(move item) }
+        }
+    }
+    if n > 0 { ready.release(n) }
+}
+
+priv fn pop_work(q: std.sync.Shared<std.sync.Mutex<WorkQueue>>) -> Option<WorkItem> {
+    std.sync.Shared.with_mutex(q) { mut wq =>
+        if !wq.rel.is_empty() {
+            return try { .Some(wq.rel.pop_linear()?) } catch { std.NotFound {} => .None }
+        }
+        if !wq.full.is_empty() {
+            return try { .Some(wq.full.pop_linear()?) } catch { std.NotFound {} => .None }
+        }
+        .None
+    }
+}
+
+priv struct SubNode {
+    global_id: u64,
+    local_parent: u32,
+    parent_slot: u32,
+    listing: Listing,
+    keep_handle: u64,
+    needs_enqueue: bool
+}
+
+priv struct SubtreeResult {
+    nodes: Vec<SubNode>,
+    scratch: Scratch,
+    dirs_done: u64,
+    entries_done: u64
+}
+
+priv fn empty_result() -> SubtreeResult {
+    SubtreeResult {
+        nodes: Vec.with_capacity(32),
+        scratch: Scratch { rows: Vec.with_capacity(256), names: Vec.with_capacity(4096) },
+        dirs_done: 0,
+        entries_done: 0
+    }
+}
+
+@derive(Copy)
+priv struct DfsFrame {
+    handle: u64,
+    node_idx: u32,
+    row_cursor: u32,
+    row_end: u32,
+    row_base: u32,
+    name_base: u32,
+    path_saved_len: u32
+}
+
+// Helper to append "\name\0" onto a path buffer (without trailing NUL), returning previous len.
+@inline
+@overflow(wrap)
+priv fn push_path_seg(mut path_buf: Vec<u16>, seg: [u16]) -> u32 {
+    let saved = path_buf.len().to_u32()
+    if saved > 0 && path_buf[saved.to_u64() - 1] != 92 { path_buf.push(92) }
+    append_units(mut path_buf, seg)
+    path_buf.push(0)
+    saved
+}
+
+// Count non-link subdirectories in a completed listing slice.
+@inline
+@overflow(wrap)
+priv fn count_subdirs(rows: [Entry], r0: u64, rn: u64) -> u64 {
+    let n = 0u64
+    for i in r0..r0 + rn {
+        let r = rows[i]
+        if r.folder && (r.flags & LINK) == 0 { n += 1 }
+    }
+    n
+}
+
+// Open, enumerate, and optionally expand a directory via relative NtOpenFile DFS
+// while its parent HANDLE is open. Keeps per-worker open handles <= MAX_DFS_DEPTH.
+@overflow(wrap)
+priv fn process_work_item(
+    move work: WorkItem,
+    ids: bool,
+    mut ob: OpenBlock,
+    mut buffer: Vec<u16>,
+    mut path_buf: Vec<u16>,
+    mut stack: Vec<DfsFrame>,
+    mut res: SubtreeResult,
+    active_handles: std.sync.Shared<std.sync.Atomic<u64>>
+) needs { Win } {
+    res.nodes.clear()
+    res.scratch.rows.clear()
+    res.scratch.names.clear()
+    res.dirs_done = 0
+    res.entries_done = 0
+
+    let parent_h = if work.parent is .Some(sh) {
+        sh.with(|p: ParentHandle| -> u64 { p.handle })
+    } else { 0u64 }
+
+    let base_len = 0u64
+    path_buf.clear()
+    if work.parent is .Some(sh) {
+        sh.with(|p: ParentHandle| -> () { append_units(mut path_buf, p.base_path.view_of()) })
+        base_len = path_buf.len()
+    }
+
+    let budget = SUBTREE_BUDGET
+    let item_count = work.items.len()
+    for idx in 0..item_count {
+        let ct = work.items[idx]
+        let ns = ct.name_start.to_u64()
+        let nl = ct.name_len.to_u64()
+        let seg = work.names.view_of()[ns..ns + nl]
+
+        // Build verbatim fallback path (with NUL) for probes or CreateFileW fallback.
+        path_buf.truncate(base_len)
+        if parent_h != 0 {
+            let _ = push_path_seg(mut path_buf, seg)
+        } else {
+            append_units(mut path_buf, seg)
+        }
+
+        let (h, err) = if parent_h != 0 {
+            open_dir_relative(mut ob, parent_h, seg)
+        } else {
+            open_dir_path(path_buf.view_of())
+        }
+
+        let listing = Listing {
+            row_start: res.scratch.rows.len().to_u32(),
+            name_start: res.scratch.names.len().to_u32()
+        }
+        if h == std.u64.MAX {
+            listing.error = err
+            res.dirs_done += 1
+            res.nodes.push(SubNode { global_id: ct.id, local_parent: 0, parent_slot: 0, listing: move listing, keep_handle: 0, needs_enqueue: false })
+            continue
+        }
+
+        enumerate_handle(mut listing, mut res.scratch, h, path_buf.view_of(), mut buffer, ids)
+        if listing.needs_probe { check_exceptions(mut listing, mut res.scratch, path_buf.view_of()) }
+        let r0 = listing.row_start.to_u64()
+        let rn = listing.row_len.to_u64()
+        let n0 = listing.name_start.to_u64()
+        let sub_count = if listing.has_folders || listing.cloud != 0 { count_subdirs(res.scratch.rows.view_of(), r0, rn) } else { 0u64 }
+        res.dirs_done += 1
+        res.entries_done += rn
+
+        let keep_h = 0u64
+        let do_dfs = false
+        let needs_enq = false
+        if sub_count == 0 {
+            let _ = Win.nt_close(h)
+        } else if sub_count <= WIDE_CHILDREN && budget > 0 && res.entries_done < SUBTREE_ENTRY_BUDGET {
+            do_dfs = true
+        } else {
+            needs_enq = true
+            let cur_open = active_handles.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Relaxed) })
+            if cur_open < MAX_SHARED_HANDLES {
+                let _ = active_handles.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1, std.sync.Ordering.Relaxed) })
+                keep_h = h
+            } else {
+                let _ = Win.nt_close(h)
+            }
+        }
+
+        let root_node_idx = res.nodes.len().to_u32()
+        res.nodes.push(SubNode { global_id: ct.id, local_parent: 0, parent_slot: 0, listing: move listing, keep_handle: keep_h, needs_enqueue: needs_enq })
+
+        if do_dfs {
+            if !path_buf.is_empty() && path_buf[path_buf.len() - 1] == 0 { path_buf.truncate(path_buf.len() - 1) }
+            stack.clear()
+            stack.push(DfsFrame {
+                handle: h,
+                node_idx: root_node_idx,
+                row_cursor: r0.to_u32(),
+                row_end: (r0 + rn).to_u32(),
+                row_base: r0.to_u32(),
+                name_base: n0.to_u32(),
+                path_saved_len: base_len.to_u32()
+            })
+
+            while !stack.is_empty() {
+                let top_i = stack.len() - 1
+                let frame = stack[top_i]
+                let cur = frame.row_cursor.to_u64()
+                let end = frame.row_end.to_u64()
+                let found_row = std.u64.MAX
+                while cur < end {
+                    let r = res.scratch.rows[cur]
+                    if r.folder && (r.flags & LINK) == 0 {
+                        found_row = cur
+                        cur += 1
+                        break
+                    }
+                    cur += 1
+                }
+                stack[top_i].row_cursor = cur.to_u32()
+
+                if found_row == std.u64.MAX {
+                    let popped = stack.items.pop()
+                    let _ = Win.nt_close(popped.handle)
+                    path_buf.truncate(popped.path_saved_len.to_u64())
+                    continue
+                }
+
+                if budget == 0 || res.entries_done >= SUBTREE_ENTRY_BUDGET {
+                    let popped = stack.items.pop()
+                    res.nodes[popped.node_idx.to_u64()].needs_enqueue = true
+                    let cur_open = active_handles.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Relaxed) })
+                    if cur_open < MAX_SHARED_HANDLES {
+                        let _ = active_handles.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1, std.sync.Ordering.Relaxed) })
+                        res.nodes[popped.node_idx.to_u64()].keep_handle = popped.handle
+                    } else {
+                        let _ = Win.nt_close(popped.handle)
+                    }
+                    path_buf.truncate(popped.path_saved_len.to_u64())
+                    continue
+                }
+
+                budget -= 1
+                let crow = res.scratch.rows[found_row]
+                let cns = frame.name_base.to_u64() + crow.start.to_u64()
+                let cnl = crow.length.to_u64()
+                let saved_p = push_path_seg(mut path_buf, res.scratch.names.view_of()[cns..cns + cnl])
+                let (ch, cerr) = open_dir_relative(mut ob, frame.handle, res.scratch.names.view_of()[cns..cns + cnl])
+
+                let clist = Listing {
+                    row_start: res.scratch.rows.len().to_u32(),
+                    name_start: res.scratch.names.len().to_u32()
+                }
+                let pslot = (found_row - frame.row_base.to_u64()).to_u32()
+                if ch == std.u64.MAX {
+                    clist.error = cerr
+                    res.dirs_done += 1
+                    res.nodes.push(SubNode { global_id: std.u64.MAX, local_parent: frame.node_idx, parent_slot: pslot, listing: move clist, keep_handle: 0, needs_enqueue: false })
+                    path_buf.truncate(saved_p.to_u64())
+                    continue
+                }
+
+                enumerate_handle(mut clist, mut res.scratch, ch, path_buf.view_of(), mut buffer, ids)
+                if clist.needs_probe { check_exceptions(mut clist, mut res.scratch, path_buf.view_of()) }
+                let cr0 = clist.row_start.to_u64()
+                let crn = clist.row_len.to_u64()
+                let cn0 = clist.name_start.to_u64()
+                let csub = if clist.has_folders || clist.cloud != 0 { count_subdirs(res.scratch.rows.view_of(), cr0, crn) } else { 0u64 }
+                res.dirs_done += 1
+                res.entries_done += crn
+
+                let ckeep = 0u64
+                let push_frame = false
+                let cneeds_enq = false
+                if csub == 0 {
+                    let _ = Win.nt_close(ch)
+                } else if csub <= WIDE_CHILDREN && budget > 0 && res.entries_done < SUBTREE_ENTRY_BUDGET && stack.len() < MAX_DFS_DEPTH {
+                    push_frame = true
+                } else {
+                    cneeds_enq = true
+                    let cur_open = active_handles.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Relaxed) })
+                    if cur_open < MAX_SHARED_HANDLES {
+                        let _ = active_handles.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1, std.sync.Ordering.Relaxed) })
+                        ckeep = ch
+                    } else {
+                        let _ = Win.nt_close(ch)
+                    }
+                }
+
+                let cnode_idx = res.nodes.len().to_u32()
+                res.nodes.push(SubNode { global_id: std.u64.MAX, local_parent: frame.node_idx, parent_slot: pslot, listing: move clist, keep_handle: ckeep, needs_enqueue: cneeds_enq })
+
+                if push_frame {
+                    if !path_buf.is_empty() && path_buf[path_buf.len() - 1] == 0 { path_buf.truncate(path_buf.len() - 1) }
+                    stack.push(DfsFrame {
+                        handle: ch,
+                        node_idx: cnode_idx,
+                        row_cursor: cr0.to_u32(),
+                        row_end: (cr0 + crn).to_u32(),
+                        row_base: cr0.to_u32(),
+                        name_base: cn0.to_u32(),
+                        path_saved_len: saved_p
+                    })
+                } else {
+                    path_buf.truncate(saved_p.to_u64())
+                }
+            }
+        }
+    }
+
+    if move work.parent is .Some(sh) {
+        release_parent(move sh, active_handles)
+    }
+}
+
+// Persistent worker thread loop. Uses permit semaphore for dynamic width tuning
+// and work_ready semaphore + priority LIFO WorkQueue for zero-barrier execution.
+priv fn worker_loop(
+    ids: bool,
+    work_q: std.sync.Shared<std.sync.Mutex<WorkQueue>>,
+    work_ready: std.sync.Semaphore,
+    done_ch: std.sync.Channel<SubtreeResult>,
+    recycle_rx: std.sync.Channel<SubtreeResult>,
+    active_handles: std.sync.Shared<std.sync.Atomic<u64>>,
+    permits: std.sync.Semaphore,
+    park_excess: std.sync.Shared<std.sync.Atomic<u64>>
+) needs { Win } {
+    let ob = new_open_block()
+    let buffer = Vec.filled<u16>(32768, 0)
+    let path_buf: Vec<u16> = Vec.with_capacity(512)
+    let stack: Vec<DfsFrame> = Vec.with_capacity(MAX_DFS_DEPTH + 1)
+    let has_permit = false
+    loop {
+        if !has_permit {
+            permits.acquire(1)
+            has_permit = true
+        }
+        work_ready.acquire(1)
+        let opt = pop_work(work_q)
+        let .Some(item) = move opt else { break }
+        let res = match recycle_rx.try_recv() {
+            .Ok(r) => move r,
+            .Err(_) => empty_result()
+        }
+        process_work_item(move item, ids, mut ob, mut buffer, mut path_buf, mut stack, mut res, active_handles)
+        let _ = done_ch.send(move res)
+
+        let should_park = park_excess.with(|a: std.sync.Atomic<u64>| -> bool {
+            let cur = a.load(std.sync.Ordering.Relaxed)
+            if cur == 0 { return false }
+            let (_, ok) = a.compare_exchange(cur, cur - 1, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+            ok
+        })
+        if should_park {
+            has_permit = false
+        }
+    }
+    if has_permit { permits.release(1) }
+}
+
+// Wall-clock microseconds. The three sections exclude setup and final IPC.
+@derive(Copy, std.Json)
+priv struct Timing { readUs: u64 = 0, mergeUs: u64 = 0, previewUs: u64 = 0, rounds: u64 = 0, parallel: u64 = 0, fixed: bool = false }
+
 @derive(std.Json)
 priv struct Progress {
+    volumeId: str = "", spaceScope: str = "unknown",
+    timing: Timing = Timing {},
+    mode: str = "directory", layoutError: u32 = 0, layoutMs: u64 = 0, layoutRecords: u64 = 0, layoutStage: str = "",
     event: str, files: u64 = 0, dirs: u64 = 0, bytes: u64 = 0, allocated: u64 = 0,
     errors: u64 = 0, links: u64 = 0, ms: u64 = 0, workers: u64,
     total: u64 = 0, free: u64 = 0, duplicates: u64 = 0, estimates: u64 = 0,
@@ -135,77 +891,422 @@ priv fn send<T: std.Json>(data: T) needs { std.sys.Stdio } fails { std.sys.IoErr
     std.sys.Stdio.write_out(line)?
 }
 
-priv fn scan(letter: str, mut watch: Watch) -> Vec<Directory> needs { Win, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
-    let started = std.perf.now_ns()
-    let path = std.utf16.utf8_to_utf16("\\\\?\\$letter:\\")
-    path.push(0)
-    let tree: Vec<Directory> = []
-    tree.push(empty_dir())
-    let todo: Vec<Job> = []
-    todo.push(Job { id: 0, path, listing: empty_dir() })
-    let ntfs = is_ntfs(letter)
-    let seen: Set<u64> = Set.new()
-    let stats = Progress { event: "progress", workers: std.tasks.Tasks.width(), ntfs, preview: [], issues: [] }
-    let issues: Vec<Issue> = []
-    let last = 0u64
-    let tiles: Vec<Tile> = []
-    let limit = std.num.clamp(stats.workers * 4, 4u64, 128u64)
-    while !todo.is_empty() {
-        let count = std.num.min(todo.len(), limit * 16)
-        let used = std.num.min(count, limit)
-        while tiles.len() < used {
-            tiles.push(Tile { jobs: Vec.with_capacity(16), buffer: Vec.filled<u16>(32768, 0), ids: ntfs })
+// Enqueue all unlisted children of a merged directory into the priority LIFO WorkQueue
+// in a single batched mutex lock + semaphore release.
+priv fn enqueue_unlisted(
+    tree: Tree,
+    root: Vec<u16>,
+    parent_id: u64,
+    keep_handle: u64,
+    unlisted: [u64],
+    mut in_flight: u64,
+    work_q: std.sync.Shared<std.sync.Mutex<WorkQueue>>,
+    work_ready: std.sync.Semaphore,
+    active_handles: std.sync.Shared<std.sync.Atomic<u64>>
+) needs { Win } {
+    let n = unlisted.len()
+    if n == 0 {
+        if keep_handle != 0 {
+            let _ = Win.nt_close(keep_handle)
+            let _ = active_handles.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_sub(1, std.sync.Ordering.Relaxed) })
         }
-        for i in 0..count { tiles[i % used].jobs.push(todo.items.pop()) }
-        std.tasks.par_for_chunks_mut(mut tiles[0..used], 1, read_tiles)
-        for t in 0..used {
-            while !tiles[t].jobs.is_empty() {
-                let Job { id, path, listing } = tiles[t].jobs.items.pop()
-                listing.parent = tree[id].parent
-                listing.slot = tree[id].slot
-                listing.listed = true
-                stats.cloud += listing.cloud
-                stats.recovered += listing.recovered
-                if ntfs { stats.duplicates += unique_bytes(mut listing, mut seen) }
-                if listing.no_ids { stats.missingIds += 1 }
-                if listing.estimated { listing.totals.estimates = 1; stats.estimates += 1 }
-                if listing.error != 0 {
-                    listing.totals.errors = 1
-                    stats.errors += 1
-                    if listing.error == 5 || listing.error == 0xc0000022 { stats.denied += 1 }
-                    if issues.len() < 128 {
-                        let cut = std.num.min(path.len() - 1, 1028u64)
-                        let location = std.utf16.utf16_to_utf8_lossy(path.view_of()[4..cut])
-                        if cut + 1 < path.len() { location.push("...") }
-                        issues.push(Issue { path: location, code: listing.error })
-                    }
-                }
-                schedule_children(mut listing, id, path, mut todo, mut tree)
-                stats.files += listing.totals.files
-                stats.dirs += 1
-                stats.bytes += listing.totals.size
-                stats.allocated += listing.totals.allocated
-                stats.links += listing.links
-                tree[id] = move listing
-                propagate(mut tree, id)
+        return
+    }
+    let chunk_size = if n > 2048 { CHUNK_CHILDREN_LARGE } else { CHUNK_CHILDREN_SMALL }
+    let chunk_count = (n + chunk_size - 1) / chunk_size
+    let batch = Vec.new_linear<WorkItem>()
+    batch.reserve(chunk_count)
+    if keep_handle != 0 {
+        let base = full_path(tree, root, parent_id)
+        if !base.is_empty() && base[base.len() - 1] == 0 { base.truncate(base.len() - 1) }
+        let sh = std.sync.Shared.new(ParentHandle {
+            handle: keep_handle,
+            refs: std.sync.Atomic.new<u64>(chunk_count),
+            base_path: move base
+        })
+        let pos = 0u64
+        while pos < n {
+            let end = std.num.min(n, pos + chunk_size)
+            let items: Vec<ChildTask> = Vec.with_capacity(end - pos)
+            let names: Vec<u16> = Vec.with_capacity((end - pos) * 16)
+            for i in pos..end {
+                let cid = unlisted[i]
+                let row = dir_row(tree, parent_id, tree.dirs[cid].slot)
+                let ns = names.len().to_u32()
+                append_units(mut names, name_slice(tree.names, row.start, row.length))
+                items.push(ChildTask { id: cid, name_start: ns, name_len: row.length })
+            }
+            let handle_ref = sh.share()
+            batch.push_linear(WorkItem { parent: .Some(move handle_ref), names: move names, items: move items })
+            pos = end
+        }
+        std.sync.Shared.release(move sh)
+        in_flight += chunk_count
+        push_work_batch(work_q, work_ready, move batch, true)
+        return
+    }
+    // Fallback without open parent handle: batch children into chunks.
+    let pos = 0u64
+    while pos < n {
+        let end = std.num.min(n, pos + chunk_size)
+        let items: Vec<ChildTask> = Vec.with_capacity(end - pos)
+        let names: Vec<u16> = Vec.with_capacity((end - pos) * 64)
+        for i in pos..end {
+            let cid = unlisted[i]
+            let p = full_path(tree, root, cid)
+            let ns = names.len().to_u32()
+            let plen = p.len().to_u16()
+            append_units(mut names, p.view_of())
+            items.push(ChildTask { id: cid, name_start: ns, name_len: plen })
+        }
+        batch.push_linear(WorkItem { parent: .None, names: move names, items: move items })
+        pos = end
+    }
+    in_flight += chunk_count
+    push_work_batch(work_q, work_ready, move batch, false)
+}
+
+priv fn merge_subtree(
+    mut tree: Tree,
+    root: Vec<u16>,
+    res: SubtreeResult,
+    ntfs: bool,
+    mut seen: FileIds,
+    mut dup_alloc: FrnMap,
+    mut dup_bloom: [u64],
+    mut stats: Progress,
+    mut issues: Vec<Issue>,
+    mut in_flight: u64,
+    work_q: std.sync.Shared<std.sync.Mutex<WorkQueue>>,
+    work_ready: std.sync.Semaphore,
+    active_handles: std.sync.Shared<std.sync.Atomic<u64>>,
+    mut local_ids: Vec<u64>,
+    mut node_children: Vec<Vec<u64>>,
+    mut unlisted: Vec<u64>
+) needs { Win } {
+    let n_nodes = res.nodes.len()
+    local_ids.clear()
+    if node_children.len() < n_nodes {
+        node_children.reserve(n_nodes - node_children.len())
+        while node_children.len() < n_nodes { node_children.push([]) }
+    }
+
+    let t_rows = res.scratch.rows.view_of()
+    let t_names = res.scratch.names.view_of()
+    let any_enqueue = false
+
+    // Phase 1: commit every node in DFS pre-order.
+    for i in 0..n_nodes {
+        let gid = res.nodes[i].global_id
+        let id = if gid != std.u64.MAX {
+            gid
+        } else {
+            let pid = local_ids[res.nodes[i].local_parent.to_u64()]
+            child_id(dir_row(tree, pid, res.nodes[i].parent_slot.to_u64()))
+        }
+        local_ids.push(id)
+
+        let collect = res.nodes[i].needs_enqueue
+        if collect {
+            node_children[i].clear()
+            any_enqueue = true
+        } else if res.nodes[i].keep_handle != 0 {
+            any_enqueue = true
+        }
+
+        let list = res.nodes[i].listing
+        stats.cloud += list.cloud
+        stats.recovered += list.recovered
+        if list.no_ids { stats.missingIds += 1 }
+        if list.estimated { stats.estimates += 1 }
+        if list.error != 0 {
+            stats.errors += 1
+            if list.error == 5 || list.error == 0xc0000022 { stats.denied += 1 }
+            if issues.len() < 128 {
+                let failed_path = full_path(tree, root, id)
+                let cut = std.num.min(failed_path.len() - 1, 1028u64)
+                let location = std.utf16.utf16_to_utf8_lossy(failed_path.view_of()[4..cut])
+                if cut + 1 < failed_path.len() { location.push("...") }
+                issues.push(Issue { path: location, code: list.error })
             }
         }
-        stats.ms = (std.perf.now_ns() - started) / 1000000
-        if stats.dirs == 1 || stats.ms >= last + 220 || todo.is_empty() {
-            read_watch(mut watch)?
-            stats.preview = preview(tree, watch.ids)
-            send(stats)?
-            stats.preview.clear()
-            last = stats.ms
+        stats.duplicates += commit_listing_with_dups(mut tree, id, list, t_rows, t_names, ntfs, mut seen, mut dup_alloc, mut dup_bloom, collect, mut node_children[i])
+        let totals = tree.dirs[id].totals
+        stats.files += totals.files
+        stats.dirs += 1
+        stats.bytes += totals.size
+        stats.allocated += totals.allocated
+        stats.links += tree.dirs[id].links
+        propagate(mut tree, id)
+    }
+
+    // Phase 2: immediately enqueue any child directories not yet enumerated by DFS.
+    if !any_enqueue { return }
+    for i in 0..n_nodes {
+        let kh = res.nodes[i].keep_handle
+        if !res.nodes[i].needs_enqueue && kh == 0 { continue }
+        let kids = node_children[i].view_of()
+        unlisted.clear()
+        if res.nodes[i].needs_enqueue {
+            for k in 0..kids.len() {
+                let cid = kids[k]
+                if !tree.dirs[cid].listed { unlisted.push(cid) }
+            }
+        }
+        enqueue_unlisted(tree, root, local_ids[i], kh, unlisted.view_of(), mut in_flight, work_q, work_ready, active_handles)
+    }
+}
+
+priv fn scan(letter: str, target: str, mut watch: Watch, requested: u64, pinned: bool, started: u64, attempt: LayoutAttempt) -> Tree needs { Win, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    // The path builder uses a root ending in backslash + NUL. CreateFileW
+    // should get the folder itself (without the final backslash) for the seed.
+    let root = std.utf16.utf8_to_utf16("\\\\?\\$target")
+    let root_copy = root.clone()
+    root_copy.push(0)
+    if !target.ends_with("\\") { root.push(92) }
+    root.push(0)
+    let tree = empty_tree()
+    tree.dirs.push(Directory { path_len: root.len() })
+    let ntfs = is_ntfs(letter)
+    let seen = file_ids()
+    let dup_alloc = frn_map()
+    let dup_bloom = [0u64; 64]
+    let stats = Progress { volumeId: watch.volume_id.clone(), event: "progress", workers: std.tasks.Tasks.width(), ntfs, preview: [], issues: [] }
+    if attempt.error != 0 {
+        stats.layoutError = attempt.error
+        stats.layoutStage = attempt.stage.clone()
+        stats.layoutRecords = attempt.records
+        stats.layoutMs = (std.perf.now_ns() - started) / 1000000
+    }
+    let issues: Vec<Issue> = []
+    let last = 0u64
+    let width_limit = if requested == 0 { stats.workers } else { std.num.min(stats.workers, requested) }
+    let fixed = pinned || requested != 0
+    let tune = parallelism(width_limit, fixed)
+    stats.timing.fixed = fixed
+    let cur_width = active_width(tune)
+
+    let work_q = std.sync.Shared.new_mutex(WorkQueue {
+        rel: Vec.new_linear<WorkItem>(),
+        full: Vec.new_linear<WorkItem>()
+    })
+    let work_ready = std.sync.Semaphore.new(0)
+    let done_ch = std.sync.Channel.unbounded<SubtreeResult>()
+    let recycle_ch = std.sync.Channel.unbounded<SubtreeResult>()
+    let active_handles = std.sync.Shared.new_atomic<u64>(0)
+    let permits = std.sync.Semaphore.new(cur_width)
+    let park_excess = std.sync.Shared.new_atomic<u64>(0)
+
+    // Seed root directory via verbatim Win32 path.
+    let root_len = root_copy.len().to_u16()
+    let seed = Vec.new_linear<WorkItem>()
+    seed.push_linear(WorkItem {
+        parent: .None,
+        names: move root_copy,
+        items: [ChildTask { id: 0, name_start: 0, name_len: root_len }]
+    })
+    push_work_batch(work_q, work_ready, move seed, false)
+    let in_flight = 1u64
+
+    let local_ids: Vec<u64> = Vec.with_capacity(64)
+    let node_children: Vec<Vec<u64>> = []
+    let unlisted: Vec<u64> = Vec.with_capacity(64)
+
+    let win_dirs = 0u64
+    let win_entries = 0u64
+    let win_items = 0u64
+    let win_start = std.perf.now_ns()
+    let settle_items = 0u64
+    let scan_err: Option<std.sys.IoError> = .None
+
+    // Lazily spawn workers only up to the highest width actually demanded by
+    // the autotuner so unused PoolTasks threads and buffers are never touched.
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let spawned = 0u64
+        while spawned < cur_width {
+            let t = fork {
+                let wq = work_q.share()
+                let ah = active_handles.share()
+                let pe = park_excess.share()
+                worker_loop(ntfs, wq, work_ready, done_ch, recycle_ch, ah, permits, pe)
+                std.sync.Shared.release_mutex_with(move wq) { move q =>
+                    std.Vec.drain_with(move q.rel) { move w =>
+                        if move w.parent is .Some(sh) { release_parent(move sh, ah) }
+                    }
+                    std.Vec.drain_with(move q.full) { move w =>
+                        if move w.parent is .Some(sh) { release_parent(move sh, ah) }
+                    }
+                }
+                std.sync.Shared.release_atomic(move ah)
+                std.sync.Shared.release_atomic(move pe)
+            }
+            tasks.push_linear(move t)
+            spawned += 1
+        }
+
+        while in_flight > 0 {
+            let t_wait = std.perf.now_ns()
+            let first = try { done_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+            let t_merge = std.perf.now_ns()
+            stats.timing.readUs += (t_merge - t_wait) / 1000
+
+            // Immediately merge without head-of-line reorder stalls.
+            if settle_items > 0 {
+                settle_items -= 1
+                if settle_items == 0 {
+                    win_dirs = 0
+                    win_entries = 0
+                    win_items = 0
+                    win_start = t_merge
+                }
+            } else {
+                win_dirs += first.dirs_done
+                win_entries += first.entries_done
+                win_items += 1
+            }
+            in_flight -= 1
+            merge_subtree(mut tree, root, first, ntfs, mut seen, mut dup_alloc, mut dup_bloom, mut stats, mut issues, mut in_flight, work_q, work_ready, active_handles, mut local_ids, mut node_children, mut unlisted)
+            let _ = recycle_ch.try_send(move first)
+
+            let drained = 1u64
+            while drained < 32 && in_flight > 0 {
+                match done_ch.try_recv() {
+                    .Ok(r) => {
+                        if settle_items > 0 {
+                            settle_items -= 1
+                            if settle_items == 0 {
+                                win_dirs = 0
+                                win_entries = 0
+                                win_items = 0
+                                win_start = std.perf.now_ns()
+                            }
+                        } else {
+                            win_dirs += r.dirs_done
+                            win_entries += r.entries_done
+                            win_items += 1
+                        }
+                        in_flight -= 1
+                        merge_subtree(mut tree, root, r, ntfs, mut seen, mut dup_alloc, mut dup_bloom, mut stats, mut issues, mut in_flight, work_q, work_ready, active_handles, mut local_ids, mut node_children, mut unlisted)
+                        let _ = recycle_ch.try_send(move r)
+                        drained += 1
+                    },
+                    .Err(_) => break
+                }
+            }
+
+            let merged = std.perf.now_ns()
+            stats.timing.mergeUs += (merged - t_merge) / 1000
+
+            // Dynamic concurrency tuning on steady-state throughput windows.
+            // Drain max(prev, desired) + 2 items after every width change so neither
+            // in-flight items from the old width nor the synchronized first cohort of
+            // newly woken workers bias the measurement, and require >= 2 waves/worker.
+            if settle_items == 0 && win_items >= cur_width * 2 && (win_dirs >= 512 || (win_dirs >= 256 && merged - win_start >= 25000000)) {
+                stats.timing.rounds += 1
+                observe(mut tune, win_dirs, win_entries, merged - win_start)
+                stats.timing.parallel = tune.best
+                let desired = active_width(tune)
+                if desired > cur_width {
+                    let prev_width = cur_width
+                    let delta = desired - cur_width
+                    let remaining_add = park_excess.with(|a: std.sync.Atomic<u64>| -> u64 {
+                        let d = delta
+                        loop {
+                            let cur = a.load(std.sync.Ordering.Relaxed)
+                            if cur == 0 { return d }
+                            let cancel = std.num.min(cur, d)
+                            let (_, ok) = a.compare_exchange(cur, cur - cancel, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+                            if ok { return d - cancel }
+                        }
+                    })
+                    if remaining_add > 0 { permits.release(remaining_add) }
+                    while spawned < desired {
+                        let t = fork {
+                            let wq = work_q.share()
+                            let ah = active_handles.share()
+                            let pe = park_excess.share()
+                            worker_loop(ntfs, wq, work_ready, done_ch, recycle_ch, ah, permits, pe)
+                            std.sync.Shared.release_mutex_with(move wq) { move q =>
+                                std.Vec.drain_with(move q.rel) { move w =>
+                                    if move w.parent is .Some(sh) { release_parent(move sh, ah) }
+                                }
+                                std.Vec.drain_with(move q.full) { move w =>
+                                    if move w.parent is .Some(sh) { release_parent(move sh, ah) }
+                                }
+                            }
+                            std.sync.Shared.release_atomic(move ah)
+                            std.sync.Shared.release_atomic(move pe)
+                        }
+                        tasks.push_linear(move t)
+                        spawned += 1
+                    }
+                    cur_width = desired
+                    settle_items = std.num.max(prev_width, desired) + 2
+                } else if desired < cur_width {
+                    let prev_width = cur_width
+                    let delta = cur_width - desired
+                    let _ = park_excess.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(delta, std.sync.Ordering.AcqRel) })
+                    cur_width = desired
+                    settle_items = std.num.max(prev_width, desired) + 2
+                }
+                win_dirs = 0
+                win_entries = 0
+                win_items = 0
+                win_start = merged
+            }
+
+            stats.ms = (merged - started) / 1000000
+            if !watch.one_shot && (stats.dirs == 1 || stats.ms >= last + 220 || in_flight == 0) {
+                try { read_watch(mut watch)? } catch { e => { scan_err = .Some(e); break } }
+                stats.preview = preview(tree, watch.ids)
+                try { send(stats)? } catch { e => { scan_err = .Some(e); break } }
+                stats.preview.clear()
+                last = stats.ms
+                stats.timing.previewUs += (std.perf.now_ns() - merged) / 1000
+            }
+        }
+
+        // Signal spawned workers to exit cleanly.
+        std.sync.Shared.with_mutex(work_q) { mut wq => wq.closed = true }
+        permits.release(spawned)
+        work_ready.release(spawned)
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    // Drain any remaining handles on early exit/error.
+    std.sync.Shared.release_mutex_with(move work_q) { move q =>
+        std.Vec.drain_with(move q.rel) { move w =>
+            if move w.parent is .Some(sh) { release_parent(move sh, active_handles) }
+        }
+        std.Vec.drain_with(move q.full) { move w =>
+            if move w.parent is .Some(sh) { release_parent(move sh, active_handles) }
         }
     }
+    std.sync.Channel.close_drain(move done_ch) { move r =>
+        for n in r.nodes {
+            if n.keep_handle != 0 { let _ = Win.nt_close(n.keep_handle) }
+        }
+    }
+    std.sync.Channel.release(move recycle_ch)
+    std.sync.Shared.release_atomic(move active_handles)
+    std.sync.Shared.release_atomic(move park_excess)
+
+    if scan_err is .Some(e) { fail e }
+
+    // Canonicalize hard-link attribution in deterministic DFS pre-order.
+    if ntfs && stats.duplicates > 0 {
+        let t_canon = std.perf.now_ns()
+        canonicalize_duplicates(mut tree, mut dup_alloc, dup_bloom, stats.duplicates <= 2048)
+        stats.allocated = tree.dirs[0].totals.allocated
+        stats.timing.mergeUs += (std.perf.now_ns() - t_canon) / 1000
+    }
+
+    if stats.timing.rounds == 0 { stats.timing.rounds = 1 }
+    if stats.timing.parallel == 0 { stats.timing.parallel = tune.best }
     stats.issues = move issues
     stats.event = "ready"
     stats.ms = (std.perf.now_ns() - started) / 1000000
-    let drive = volume(letter)
-    stats.total = drive.total
-    stats.free = drive.free
-    read_space(letter, mut stats)
-    send(stats)?
+    watch.result = .Some(move stats)
     tree
 }

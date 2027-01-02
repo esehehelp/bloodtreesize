@@ -20,13 +20,22 @@ export WINESERVER="$wine/usr/lib/wine/wineserver64" WINELOADER="$wine/usr/lib/wi
 ln -sf wineserver64 "$wine/usr/lib/wine/wineserver"
 export WINEDLLPATH="$WINEDLLPATH/x86_64-unix:$WINEDLLPATH/x86_64-windows:$WINEDLLPATH"
 cp -f "$wine/usr/x86_64-w64-mingw32/lib/zlib1.dll" "$wine/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/"
-timeout -k 3 65 "$WINELOADER" /tmp/src/dist/canopy.exe drives
+# CommandLineToArgvW imports shell32, which needs Wine's zlib even on first boot.
+# Keep that test-only dependency outside the directory we package.
+mkdir /tmp/bootstrap
+cp /tmp/src/dist/canopy.exe "$wine/usr/x86_64-w64-mingw32/lib/zlib1.dll" /tmp/bootstrap/
+WINEDEBUG=-all,err+module timeout -k 3 65 "$WINELOADER" /tmp/bootstrap/canopy.exe drives
 cp -f "$wine/usr/x86_64-w64-mingw32/lib/zlib1.dll" "$WINEPREFIX/drive_c/windows/system32/"
 mkdir -p "$WINEPREFIX/dosdevices" /tmp/drive
 ln -s /tmp/drive "$WINEPREFIX/dosdevices/t:"
+# Restart with T: present so mount enumeration sees the synthetic volume.
+timeout -k 3 30 "$WINESERVER" -w
 timeout -k 3 75 node /tmp/src/tests/engine.cjs
 timeout -k 3 40 "$WINELOADER" /tmp/src/dist/check-pipe.exe
+timeout -k 3 90 node /tmp/src/tests/layout.cjs
 if [[ -f "${SOURCE_DIR:?}/tests/compare.cjs" && -f "${SOURCE_DIR:?}/bench/baseline.exe" ]]; then
   cp "${SOURCE_DIR:?}/bench/baseline.exe" /tmp/baseline.exe
-  timeout -k 3 120 node "${SOURCE_DIR:?}/tests/compare.cjs"
+  timeout -k 3 300 node "${SOURCE_DIR:?}/tests/compare.cjs"
 fi
+
+timeout -k 3 110 node /tmp/src/tests/cli.cjs

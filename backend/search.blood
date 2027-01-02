@@ -1,0 +1,181 @@
+namespace canopy
+
+// Single-step <wide>/<narrow> mappings in U+FF5F..FFEE. Unassigned slots
+// map to themselves. Unlike NFKC, this leaves e.g. circled digits alone.
+priv const WIDTH_MAP: [u16; 144] = [
+    0x2985u16, 0x2986u16, 0x3002u16, 0x300cu16, 0x300du16, 0x3001u16, 0x30fbu16, 0x30f2u16,
+    0x30a1u16, 0x30a3u16, 0x30a5u16, 0x30a7u16, 0x30a9u16, 0x30e3u16, 0x30e5u16, 0x30e7u16,
+    0x30c3u16, 0x30fcu16, 0x30a2u16, 0x30a4u16, 0x30a6u16, 0x30a8u16, 0x30aau16, 0x30abu16,
+    0x30adu16, 0x30afu16, 0x30b1u16, 0x30b3u16, 0x30b5u16, 0x30b7u16, 0x30b9u16, 0x30bbu16,
+    0x30bdu16, 0x30bfu16, 0x30c1u16, 0x30c4u16, 0x30c6u16, 0x30c8u16, 0x30cau16, 0x30cbu16,
+    0x30ccu16, 0x30cdu16, 0x30ceu16, 0x30cfu16, 0x30d2u16, 0x30d5u16, 0x30d8u16, 0x30dbu16,
+    0x30deu16, 0x30dfu16, 0x30e0u16, 0x30e1u16, 0x30e2u16, 0x30e4u16, 0x30e6u16, 0x30e8u16,
+    0x30e9u16, 0x30eau16, 0x30ebu16, 0x30ecu16, 0x30edu16, 0x30efu16, 0x30f3u16, 0x3099u16,
+    0x309au16, 0x3164u16, 0x3131u16, 0x3132u16, 0x3133u16, 0x3134u16, 0x3135u16, 0x3136u16,
+    0x3137u16, 0x3138u16, 0x3139u16, 0x313au16, 0x313bu16, 0x313cu16, 0x313du16, 0x313eu16,
+    0x313fu16, 0x3140u16, 0x3141u16, 0x3142u16, 0x3143u16, 0x3144u16, 0x3145u16, 0x3146u16,
+    0x3147u16, 0x3148u16, 0x3149u16, 0x314au16, 0x314bu16, 0x314cu16, 0x314du16, 0x314eu16,
+    0xffbfu16, 0xffc0u16, 0xffc1u16, 0x314fu16, 0x3150u16, 0x3151u16, 0x3152u16, 0x3153u16,
+    0x3154u16, 0xffc8u16, 0xffc9u16, 0x3155u16, 0x3156u16, 0x3157u16, 0x3158u16, 0x3159u16,
+    0x315au16, 0xffd0u16, 0xffd1u16, 0x315bu16, 0x315cu16, 0x315du16, 0x315eu16, 0x315fu16,
+    0x3160u16, 0xffd8u16, 0xffd9u16, 0x3161u16, 0x3162u16, 0x3163u16, 0xffddu16, 0xffdeu16,
+    0xffdfu16, 0xa2u16, 0xa3u16, 0xacu16, 0xafu16, 0xa6u16, 0xa5u16, 0x20a9u16,
+    0xffe7u16, 0x2502u16, 0x2190u16, 0x2191u16, 0x2192u16, 0x2193u16, 0x25a0u16, 0x25cbu16,
+]
+
+@inline
+priv fn width_char(c: u32) -> u32 {
+    if c == 0x3000 { return 32 }
+    if c >= 0xff01 && c <= 0xff5e { return c - 0xfee0 }
+    if c >= 0xff5f && c <= 0xffee { return WIDTH_MAP[(c - 0xff5f).to_u64()].to_u32() }
+    c
+}
+
+// Stream UTF-16 directly from the scan arena. No per-entry allocation for
+// literals; the same scalar decoder is used on both sides of the match.
+@inline
+priv fn search_char(name: [u16], mut pos: u64, width: bool, fold: bool) -> u32 {
+    let unit = name[pos]
+    pos += 1
+    let c = unit.to_u32()
+    if c < 128 { return if fold && c >= 65 && c <= 90 { c + 32 } else { c } }
+    if c >= 0xd800 && c <= 0xdfff {
+        if !std.utf16.is_high_surrogate(unit) || pos == name.len() || !std.utf16.is_low_surrogate(name[pos]) { return 0xfffd }
+        c = std.utf16.surrogate_scalar(unit, name[pos])
+        pos += 1
+    }
+    if width {
+        c = width_char(c)
+        if c >= 0x3040 && c <= 0x30ff && pos < name.len() {
+            let mark = width_char(name[pos].to_u32())
+            if mark == 0x3099 || mark == 0x309a {
+                if std.text.compose(std.text.Char(c), std.text.Char(mark)) is .Some(kana) {
+                    pos += 1
+                    return kana
+                }
+            }
+        }
+    }
+    if fold { std.text.fold_char(std.text.Char(c)) } else { c }
+}
+
+priv fn regex_text(name: [u16], width: bool) -> str {
+    if !width { return std.utf16.utf16_to_utf8_lossy(name) }
+    let out = ""
+    let pos = 0u64
+    while pos < name.len() {
+        let c = search_char(name, mut pos, true, false)
+        std.text.push_char(mut out, std.text.Char(c))
+    }
+    out
+}
+
+priv struct NameQuery {
+    fold: bool, width: bool, exact: bool, contains: bool,
+    needle: Vec<u32>, failure: Vec<u64>, pattern: Option<regex.Matcher> = .None
+}
+
+priv fn compile_query(mode: str, text: str, sensitive: bool, width: bool) -> NameQuery fails { CliProblem } {
+    if text.is_empty() || text.len() > 4096 { fail CliProblem { message: "expected a name pattern of 1..4096 UTF-8 bytes" } }
+    let query = NameQuery { fold: !sensitive, width, exact: mode == "--exact", contains: mode == "--contains", needle: [], failure: [] }
+    let units = std.utf16.utf8_to_utf16(text)
+    if mode == "--regex" {
+        let pattern = regex_text(units, width)
+        let source = if sensitive { pattern.clone() } else { "(?i)$pattern" }
+        let compiled = regex.Matcher.compile(source, regex.CompileOptions { budget: .Runtime }) catch {
+            e => fail CliProblem { message: "invalid or unsupported regular expression: ${e.why}" }
+        }
+        query.pattern = .Some(move compiled)
+        return move query
+    }
+    let pos = 0u64
+    let k = 0u64
+    while pos < units.len() {
+        let c = search_char(units, mut pos, width, !sensitive)
+        // KMP failure links keep substring search linear even for repeated text.
+        if query.contains && !query.needle.is_empty() {
+            while k > 0 && query.needle[k] != c { k = query.failure[k - 1] }
+            if query.needle[k] == c { k += 1 }
+        }
+        query.failure.push(k)
+        query.needle.push(c)
+    }
+    move query
+}
+
+priv fn matches_name(query: NameQuery, name: [u16]) -> bool {
+    if query.pattern is .Some(matcher) { return regex.is_match(matcher, regex_text(name, query.width)) }
+    let n = query.needle.len()
+    if name.len() < n { return false }
+    let pos = 0u64
+    let k = 0u64
+    while pos < name.len() {
+        let c = search_char(name, mut pos, query.width, query.fold)
+        if c != query.needle[k] {
+            if !query.contains { return false }
+            while k > 0 && c != query.needle[k] { k = query.failure[k - 1] }
+            if c != query.needle[k] { continue }
+        }
+        k += 1
+        if k == n { return !query.exact || pos == name.len() }
+    }
+    false
+}
+
+// The GUI never sends a path or a command-line argument. The q line contains
+// a request number, five selectors and decimal UTF-16 units. Even whitespace
+// in a regex cannot break the line protocol. Only the latest hits are usable.
+priv struct SearchCache { request: u64 = 0, hits: Vec<Hit> }
+
+@derive(std.Json)
+priv struct SearchResult {
+    event: str = "search", request: u64, problem: str = "",
+    matched: u64 = 0, truncated: bool = false, items: Vec<ReportRow>
+}
+
+priv fn interactive_options(letter: str, fields: Vec<str>) -> Options fails { CliProblem } {
+    if fields.len() < 8 || fields.len() > 263 { fail CliProblem { message: "invalid search length" } }
+    let mode = match fields[2] {
+        "0" => "--contains", "1" => "--prefix", "2" => "--exact", "3" => "--regex",
+        _ => fail CliProblem { message: "invalid search mode" }
+    }
+    let kind = match fields[3] {
+        "0" => "all", "1" => "file", "2" => "dir",
+        _ => fail CliProblem { message: "invalid search type" }
+    }
+    let sensitive = number("case", fields[4], 0, 1)? == 1
+    let width = number("width", fields[5], 0, 1)? == 1
+    let logical = number("order", fields[6], 0, 1)? == 1
+    let units: Vec<u16> = []
+    for i in 7..fields.len() {
+        let unit = number("unit", fields[i], 1, 65535)?
+        units.push(unit.to_u16())
+    }
+    let text = std.utf16.utf16_to_utf8_strict(units) ?? ""
+    let query = compile_query(mode, text, sensitive, width)?
+    // Keep even a page of very long, JSON-escaped paths under the pipe limit.
+    Options { root: "$letter:\\", kind, depth: std.u64.MAX, top: 32,
+        sort: if logical { "logical" } else { "allocated" }, query: .Some(move query) }
+}
+
+priv fn search_tree(letter: str, tree: Tree, fields: Vec<str>, mut cache: SearchCache) -> SearchResult {
+    cache.hits.clear()
+    let request = if fields.len() > 1 { std.num.parse_u64(fields[1]) ?? 0u64 } else { 0u64 }
+    cache.request = request
+    let opt = interactive_options(letter, fields) catch {
+        e => return SearchResult { request, problem: e.message.clone(), items: [] }
+    }
+    let (matched, hits) = largest(tree, opt)
+    let items = report_items(tree, opt.root, hits)
+    cache.hits = move hits
+    SearchResult { request, matched, truncated: matched > items.len(), items }
+}
+
+priv fn reveal_hit(letter: str, tree: Tree, fields: Vec<str>, cache: SearchCache) -> str {
+    if fields.len() != 3 { return "" }
+    let request = std.num.parse_u64(fields[1]) ?? 0u64
+    let index = std.num.parse_u64(fields[2]) ?? std.u64.MAX
+    if request == 0 || request != cache.request || index >= cache.hits.len() { return "" }
+    let hit = cache.hits[index]
+    shell_path(letter, tree, hit.parent, hit.slot, "r")
+}

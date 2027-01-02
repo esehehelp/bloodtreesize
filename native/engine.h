@@ -14,7 +14,7 @@ public:
     ~Engine();
     Engine() = default;
     Engine(const Engine&) = delete;
-    bool start(HWND target, const std::wstring& exe, wchar_t letter, unsigned long long session);
+    bool start(HWND target, const std::wstring& exe, wchar_t letter, unsigned long long session, unsigned parallel = 0, bool layout = false);
     bool take(Packet& packet);
     bool send(const std::wstring& message);
     void stop();

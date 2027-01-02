@@ -1,0 +1,151 @@
+namespace canopy
+
+// The CLI ranks *all* matching entries together. Keep only K references;
+// no path construction, JSON conversion or per-folder sort during traversal.
+@derive(Copy)
+priv struct Hit { parent: u64, slot: u64, depth: u64, bytes: u64, logical: u64, ordinal: u64 }
+
+@derive(Copy)
+priv struct Cursor { id: u64, slot: u64 = 0 }
+
+@inline
+priv fn better(a: Hit, b: Hit) -> bool {
+    if a.bytes != b.bytes { return a.bytes > b.bytes }
+    if a.logical != b.logical { return a.logical > b.logical }
+    a.ordinal < b.ordinal
+}
+
+// Worst hit at the root, so rejected candidates cost a single comparison.
+priv fn offer(mut heap: Vec<Hit>, hit: Hit, limit: u64) {
+    if limit == 0 { return }
+    if heap.len() < limit {
+        let i = heap.len()
+        heap.push(hit)
+        while i != 0 {
+            let parent = (i - 1) / 2
+            if !better(heap[parent], hit) { break }
+            heap[i] = heap[parent]
+            i = parent
+        }
+        heap[i] = hit
+        return
+    }
+    if !better(hit, heap[0]) { return }
+    let i = 0u64
+    while 2 * i + 1 < limit {
+        let child = 2 * i + 1
+        if child + 1 < limit && better(heap[child], heap[child + 1]) { child += 1 }
+        if !better(hit, heap[child]) { break }
+        heap[i] = heap[child]
+        i = child
+    }
+    heap[i] = hit
+}
+
+@inline
+priv fn include_name(tree: Tree, row: Entry, opt: Options) -> bool {
+    if opt.query is .Some(query) {
+        return matches_name(query, name_slice(tree.names, row.start, row.length))
+    }
+    true
+}
+
+priv fn largest(tree: Tree, opt: Options) -> (u64, Vec<Hit>) {
+    let hits: Vec<Hit> = Vec.with_capacity(opt.top)
+    let stack: Vec<Cursor> = [Cursor { id: 0 }]
+    let files = opt.kind != "dir"
+    let dirs = opt.kind != "file"
+    let logical = opt.sort == "logical"
+    let matched = 0u64
+    while !stack.is_empty() {
+        let depth = stack.len()
+        let cur = stack[depth - 1]
+        let rows = dir_rows(tree, cur.id)
+        let slot = cur.slot
+        while slot < rows.len() {
+            let row = rows[slot]
+            let bytes = if logical { row.size } else { row.allocated }
+            if bytes >= opt.min_bytes && ((row.folder && dirs) || (!row.folder && files)) && include_name(tree, row, opt) {
+                offer(mut hits, Hit { parent: cur.id, slot, depth, bytes, logical: row.size, ordinal: matched }, opt.top)
+                matched += 1
+            }
+            slot += 1
+            let child = child_id(row)
+            if child != 0 && depth < opt.depth {
+                stack[depth - 1].slot = slot
+                stack.push(Cursor { id: child })
+                break
+            }
+        }
+        if stack.len() == depth { let _ = stack.items.pop() }
+    }
+    hits.sort_by { a, b => if better(a, b) { .Less } else if better(b, a) { .Greater } else { .Equal } }
+    (matched, move hits)
+}
+
+@derive(std.Json)
+priv struct ReportRow {
+    path: str, kind: str, depth: u64, allocatedBytes: u64, logicalBytes: u64,
+    files: u64, dirs: u64, modifiedMs: u64, errors: u64, link: bool, duplicate: bool, estimated: bool
+}
+
+// The final arena, including the layout path, has stable parent/slot links.
+// Labels are untrusted data: use the JSON encoder even for control characters.
+priv fn report_row(tree: Tree, root: str, hit: Hit) -> ReportRow {
+    let row = dir_row(tree, hit.parent, hit.slot)
+    let parts: Vec<Entry> = Vec.with_capacity(hit.depth)
+    parts.push(row)
+    let id = hit.parent
+    while id != 0 {
+        let dir = tree.dirs[id]
+        parts.push(dir_row(tree, dir.parent, dir.slot))
+        id = dir.parent
+    }
+    let path = root.clone()
+    while !parts.is_empty() {
+        let part = parts.items.pop()
+        if !path.ends_with("\\") { path.push("\\") }
+        path.push(std.utf16.utf16_to_utf8_lossy(name_slice(tree.names, part.start, part.length)))
+    }
+    let child = child_id(row)
+    let t = if child == 0 { Totals {} } else { tree.dirs[child].totals }
+    let ms = row.modified / 10000
+    ReportRow {
+        path, kind: if row.folder { "dir" } else { "file" }, depth: hit.depth,
+        allocatedBytes: row.allocated, logicalBytes: row.size, files: t.files, dirs: t.dirs,
+        modifiedMs: if ms > 11644473600000 { ms - 11644473600000 } else { 0 },
+        errors: t.errors, link: (row.flags & LINK) != 0, duplicate: (row.flags & DUPLICATE) != 0,
+        estimated: if row.folder { t.estimates > 0 } else { tree.dirs[hit.parent].estimated }
+    }
+}
+
+@derive(std.Json)
+priv struct Report {
+    schemaVersion: u32 = 1, root: str, mode: str, scanMs: u64, layoutError: u32,
+    spaceScope: str, volumeId: str, volumeBytes: u64, freeBytes: u64, allocatedBytes: u64, logicalBytes: u64,
+    files: u64, dirs: u64, duplicates: u64, skippedLinks: u64, estimatedDirs: u64,
+    partial: bool, errors: u64, denied: u64, issues: Vec<Issue>,
+    sort: str, matched: u64, truncated: bool, items: Vec<ReportRow>
+}
+
+priv fn report_items(tree: Tree, root: str, hits: Vec<Hit>) -> Vec<ReportRow> {
+    let items: Vec<ReportRow> = Vec.with_capacity(hits.len())
+    for hit in hits { items.push(report_row(tree, root, hit)) }
+    items
+}
+
+priv fn report(tree: Tree, opt: Options, move stats: Progress) -> Report {
+    let (matched, hits) = largest(tree, opt)
+    let items = report_items(tree, opt.root, hits)
+    stats.issues.truncate(std.num.min(opt.issues, stats.issues.len()))
+    let totals = tree.dirs[0].totals
+    Report {
+        root: opt.root.clone(), mode: move stats.mode, scanMs: stats.ms, layoutError: stats.layoutError,
+        spaceScope: move stats.spaceScope, volumeId: move stats.volumeId,
+        volumeBytes: stats.total, freeBytes: stats.free, allocatedBytes: totals.allocated, logicalBytes: totals.size,
+        files: totals.files, dirs: totals.dirs, duplicates: stats.duplicates, skippedLinks: stats.links,
+        estimatedDirs: stats.estimates, partial: stats.errors != 0, errors: stats.errors,
+        denied: stats.denied, issues: move stats.issues, sort: opt.sort.clone(),
+        matched, truncated: matched > items.len(), items
+    }
+}

@@ -2,12 +2,15 @@ Package {
     name: "canopy"
     entry: "canopy.main"
     toolchain: "0.0.28"
+    deps: [Dep { name: "regex", source: .Blood }]
     ffi: Ffi {
         symbols: [
-            "PeekNamedPipe", "GetStdHandle", "GetCompressedFileSizeW", "NtQueryVolumeInformationFile", "NtQueryDirectoryFile", "GetVolumeInformationW", "GetLogicalDrives", "GetDriveTypeW", "GetDiskFreeSpaceExW",
+            "DeviceIoControl", "GetVolumeNameForVolumeMountPointW", "PeekNamedPipe", "GetStdHandle", "GetCompressedFileSizeW", "NtQueryVolumeInformationFile", "NtQueryDirectoryFile", "GetVolumeInformationW", "GetLogicalDrives", "GetDriveTypeW", "GetDiskFreeSpaceExW",
+            "GetCommandLineW", "CommandLineToArgvW", "LocalFree", "GetFullPathNameW", "GetFileAttributesW",
             "CreateFileW", "GetFileInformationByHandleEx", "GetLastError", "CloseHandle",
-            "FindFirstFileExW", "FindNextFileW", "FindClose"
+            "FindFirstFileExW", "FindNextFileW", "FindClose",
+            "NtOpenFile", "NtClose", "RtlNtStatusToDosError", "memmove"
         ]
-        windows: Link { libs: ["kernel32", "ntdll"] }
+        windows: Link { libs: ["kernel32", "ntdll", "shell32"] }
     }
 }

@@ -27,7 +27,7 @@ export function drawMap(map: HTMLElement, tree: Tree, drive: Volume, active: boo
   const {used,reserved,pool,delta} = account(drive,stats);
   if (!active) {
     areas.push({name:'使用中',size:used,tone:'#305986'}, {name:'空き領域',size:drive.free,tone:'#236150'});
-  } else if (!waiting && whole && tree.ready && top === tree.root && !tree.order && delta >= 0) {
+  } else if (!waiting && whole && tree.ready && top === tree.root && !tree.order && delta !== undefined && delta >= 0) {
     areas.push({name:'空き領域', size:drive.free, tone:'#226254'},
       {name:'OS 予約・プール制約',size:reserved+pool,tone:'#605342'},
       {name:'差分',size:delta,tone:'#454d5c'});

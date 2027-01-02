@@ -1,0 +1,1157 @@
+namespace canopy
+
+// Windows SDK winioctl.h: QUERY_FILE_LAYOUT_OUTPUT, FILE_LAYOUT_ENTRY,
+// FILE_LAYOUT_NAME_ENTRY, STREAM_LAYOUT_ENTRY. Offsets on the wire are byte
+// offsets. All local offsets below are **UTF-16 units** into a bounded slice.
+priv const MFT_MASK: u64 = 0x0000ffffffffffffu64
+priv const MFT_ROOT: u64 = 5
+
+// Hot run-length cache for consecutive files belonging to the same parent.
+// Buffers totals and row-run extensions in place, flushing once per run.
+priv struct Run {
+    owner: u64 = 0, id: u64 = 0,
+    delta: Totals = Totals {},
+    size_cur: u64 = 0, alloc_cur: u64 = 0,
+    row_chunk: u32 = 0, row_off_end: u32 = 0, row_added: u32 = 0,
+    in_span: bool = false, last_span: u32 = 0
+}
+
+@derive(Copy)
+priv struct LinkProbe { frn: u64, parent: u64, slot_loc: u64 }
+
+priv struct LayoutAttempt { error: u32 = 0, records: u64 = 0, stage: str = "" }
+
+priv struct Layout {
+    probes: Vec<LinkProbe>, cloud: u64 = 0,
+    run: Run = Run {},
+    tree: Tree, by_frn: FrnMap, seen: FileIds,
+    system: Set<u64>, root_frn: u64, records: u64 = 0, duplicates: u64 = 0, links: u64 = 0
+}
+
+priv fn layout_new(root: u64) -> Layout {
+    let tree = empty_tree()
+    let dir = empty_dir()
+    dir.listed = true
+    tree.dirs.push(move dir)
+    let by_frn = frn_map_eager()
+    frn_insert(mut by_frn, root, 0)
+    Layout { tree, by_frn, probes: [], seen: file_ids_eager(), system: Set.new(), root_frn: root }
+}
+
+// A file can precede its parent, even across I/O buffers. Use full FRNs,
+// including generation, not bare MFT record numbers. IDs never move.
+@inline
+priv fn directory_id(mut index: Layout, frn: u64) -> u64 {
+    let found = frn_lookup_eager(index.by_frn, frn)
+    if found != std.u64.MAX { return found }
+    let id = index.tree.dirs.len()
+    index.tree.dirs.push(empty_dir())
+    frn_insert(mut index.by_frn, frn, id)
+    id
+}
+
+// Fold a newly attached subtree or a single file into already known ancestors.
+// Stop at the first unresolved directory. Its accumulated totals will travel
+// with it when its own name arrives. Never re-count an existing directory.
+// During layout construction, dir.slot encodes (chunk << 32) | offset in RowPool.
+@overflow(wrap)
+priv fn layout_add(mut tree: Tree, start: u64, delta: Totals) -> bool {
+    let id = start
+    let depth = 0u64
+    while id != 0 && tree.dirs[id].listed {
+        depth += 1
+        if depth > 16384 { return false }
+        let parent = tree.dirs[id].parent
+        let loc = tree.dirs[id].slot
+        let rc = loc >> 32
+        let ro = loc & 0xffffffffu64
+        let t = tree.dirs[id].totals
+        tree.rows.chunks[rc][ro].size = t.size
+        tree.rows.chunks[rc][ro].allocated = t.allocated
+        if delta.size > std.u64.MAX - tree.dirs[parent].totals.size || delta.allocated > std.u64.MAX - tree.dirs[parent].totals.allocated { return false }
+        tree.dirs[parent].totals.size += delta.size
+        tree.dirs[parent].totals.allocated += delta.allocated
+        tree.dirs[parent].totals.files += delta.files
+        tree.dirs[parent].totals.dirs += delta.dirs
+        id = parent
+    }
+    true
+}
+
+// Flush buffered contiguous row extensions and totals for the active file run.
+@inline
+@overflow(wrap)
+priv fn flush_run(mut index: Layout) -> bool {
+    let owner = index.run.owner
+    if owner == 0 { return true }
+    let id = index.run.id
+    let delta = index.run.delta
+    let added = index.run.row_added
+    if added != 0 {
+        index.tree.dirs[id].row_len += added
+        if index.run.in_span {
+            index.tree.spans[index.run.last_span.to_u64()].len += added
+        }
+    }
+    index.tree.dirs[id].totals.files += delta.files
+    index.tree.dirs[id].totals.size = index.run.size_cur
+    index.tree.dirs[id].totals.allocated = index.run.alloc_cur
+    index.run.owner = 0
+    index.run.delta = Totals {}
+    index.run.row_added = 0
+    layout_add(mut index.tree, id, delta)
+}
+
+@derive(Copy)
+priv struct Metadata { frn: u64, attrs: u32, modified: u64, size: u64 = 0, allocated: u64 = 0 }
+
+// Append one entry to a directory in RowPool. Contiguous entries extend the
+// current run in O(1); fragmented directories link RunSpans with zero per-dir malloc.
+@inline
+@overflow(wrap)
+priv fn layout_push_row(mut tree: Tree, parent: u64, entry: Entry) -> u64 {
+    let (c, o) = push_row(mut tree.rows, entry)
+    let rlen = tree.dirs[parent].row_len
+    if rlen == 0 {
+        tree.dirs[parent].row_chunk = c
+        tree.dirs[parent].row_off = o
+        tree.dirs[parent].row_len = 1
+        return (c.to_u64() << 32) | o.to_u64()
+    }
+    let fspan = tree.dirs[parent].first_span
+    if fspan == 0 {
+        let rc = tree.dirs[parent].row_chunk
+        let ro = tree.dirs[parent].row_off
+        if rc == c && ro + rlen == o {
+            tree.dirs[parent].row_len = rlen + 1
+            return (c.to_u64() << 32) | o.to_u64()
+        }
+        // Transition from single contiguous run to span list.
+        let s1 = tree.spans.len().to_u32()
+        let s2 = s1 + 1
+        tree.spans.push(RunSpan { next: s2, chunk: rc, off: ro, len: rlen })
+        tree.spans.push(RunSpan { next: 0, chunk: c, off: o, len: 1 })
+        tree.dirs[parent].first_span = s1
+        tree.dirs[parent].last_span = s2
+        tree.dirs[parent].row_len = rlen + 1
+        return (c.to_u64() << 32) | o.to_u64()
+    }
+    let last_idx = tree.dirs[parent].last_span.to_u64()
+    let last = tree.spans[last_idx]
+    if last.chunk == c && last.off + last.len == o {
+        tree.spans[last_idx].len = last.len + 1
+    } else {
+        let s = tree.spans.len().to_u32()
+        tree.spans.push(RunSpan { next: 0, chunk: c, off: o, len: 1 })
+        tree.spans[last_idx].next = s
+        tree.dirs[parent].last_span = s
+    }
+    tree.dirs[parent].row_len = rlen + 1
+    (c.to_u64() << 32) | o.to_u64()
+}
+
+// Fast-path validation: short names (<16 chars, >85% of NTFS names) avoid SIMD
+// vector setup; longer names scan 16 UTF-16 units per iteration with AVX2.
+@inline
+@overflow(wrap)
+priv fn valid_layout_name(name: [u16]) -> bool {
+    let n = name.len()
+    if n == 0 || n > 255 { return false }
+    if name[0] == 46 && (n == 1 || (n == 2 && name[1] == 46)) { return false }
+    let i = 0u64
+    if n >= 16 {
+        let v0 = std.simd.u16x16.splat(0u16)
+        let v47 = std.simd.u16x16.splat(47u16)
+        let v58 = std.simd.u16x16.splat(58u16)
+        let v92 = std.simd.u16x16.splat(92u16)
+        while i + 16 <= n {
+            let v = std.simd.u16x16.load_slice(name, i)
+            if std.simd.boolx16.any((v == v0) | (v == v47) | (v == v58) | (v == v92)) { return false }
+            i += 16
+        }
+    }
+    while i < n {
+        let u = name[i]
+        if u <= 92 && (u == 0 || u == 92 || u == 47 || u == 58) { return false }
+        i += 1
+    }
+    true
+}
+
+// Push a file entry into the active run's parent without touching tree.dirs[parent]
+// on every file; falls back to layout_push_row only on chunk rollover or first file.
+@inline
+@overflow(wrap)
+priv fn attach_file_fast(mut index: Layout, file: Metadata, parent_frn: u64, name_start: u32, name_len: u16, alias: bool) -> bool {
+    if index.run.owner != parent_frn {
+        if !flush_run(mut index) { return false }
+        let parent = directory_id(mut index, parent_frn)
+        index.run.owner = parent_frn
+        index.run.id = parent
+        index.run.size_cur = index.tree.dirs[parent].totals.size
+        index.run.alloc_cur = index.tree.dirs[parent].totals.allocated
+        index.run.row_added = 0
+        let rlen = index.tree.dirs[parent].row_len
+        if rlen == 0 {
+            index.run.row_chunk = std.u32.MAX
+            index.run.row_off_end = 0
+            index.run.in_span = false
+            index.run.last_span = 0
+        } else if index.tree.dirs[parent].first_span == 0 {
+            index.run.row_chunk = index.tree.dirs[parent].row_chunk
+            index.run.row_off_end = index.tree.dirs[parent].row_off + rlen
+            index.run.in_span = false
+            index.run.last_span = 0
+        } else {
+            let ls = index.tree.dirs[parent].last_span
+            let sp = index.tree.spans[ls.to_u64()]
+            index.run.row_chunk = sp.chunk
+            index.run.row_off_end = sp.off + sp.len
+            index.run.in_span = true
+            index.run.last_span = ls
+        }
+    }
+    let allocation = if alias { 0u64 } else { file.allocated }
+    if file.size > std.u64.MAX - index.run.size_cur || allocation > std.u64.MAX - index.run.alloc_cur { return false }
+    index.run.size_cur += file.size
+    index.run.alloc_cur += allocation
+    index.run.delta.files += 1
+    index.run.delta.size += file.size
+    index.run.delta.allocated += allocation
+
+    let link = (file.attrs & REPARSE) != 0
+    let probe = (file.attrs & 0x00441000) == 0 && !link && file.size >= 65536 && allocation == 0 && (file.attrs & 0xa00) == 0
+    if probe { index.tree.dirs[index.run.id].needs_probe = true }
+    let flags = (if link { LINK } else { 0u8 }) | (if probe { PROBE } else { 0u8 })
+    if alias && file.allocated != 0 {
+        flags = flags | DUPLICATE
+        index.duplicates += 1
+    }
+    let entry = Entry {
+        start: name_start, length: name_len, folder: false, flags, modified: file.modified,
+        key: file.frn, size: file.size, allocated: allocation
+    }
+    let (c, o) = push_row(mut index.tree.rows, entry)
+    if c == index.run.row_chunk && o == index.run.row_off_end {
+        index.run.row_off_end = o + 1
+        index.run.row_added += 1
+        return true
+    }
+    // Chunk rolled over or parent's first row: commit buffered count then link normally.
+    let pid = index.run.id
+    if index.run.row_added != 0 {
+        index.tree.dirs[pid].row_len += index.run.row_added
+        if index.run.in_span {
+            index.tree.spans[index.run.last_span.to_u64()].len += index.run.row_added
+        }
+        index.run.row_added = 0
+    }
+    let rlen = index.tree.dirs[pid].row_len
+    if rlen == 0 {
+        index.tree.dirs[pid].row_chunk = c
+        index.tree.dirs[pid].row_off = o
+        index.tree.dirs[pid].row_len = 1
+        index.run.row_chunk = c
+        index.run.row_off_end = o + 1
+        index.run.in_span = false
+    } else if index.tree.dirs[pid].first_span == 0 {
+        let s1 = index.tree.spans.len().to_u32()
+        let s2 = s1 + 1
+        index.tree.spans.push(RunSpan { next: s2, chunk: index.tree.dirs[pid].row_chunk, off: index.tree.dirs[pid].row_off, len: rlen })
+        index.tree.spans.push(RunSpan { next: 0, chunk: c, off: o, len: 1 })
+        index.tree.dirs[pid].first_span = s1
+        index.tree.dirs[pid].last_span = s2
+        index.tree.dirs[pid].row_len = rlen + 1
+        index.run.row_chunk = c
+        index.run.row_off_end = o + 1
+        index.run.in_span = true
+        index.run.last_span = s2
+    } else {
+        let ls = index.tree.dirs[pid].last_span.to_u64()
+        let s = index.tree.spans.len().to_u32()
+        index.tree.spans.push(RunSpan { next: 0, chunk: c, off: o, len: 1 })
+        index.tree.spans[ls].next = s
+        index.tree.dirs[pid].last_span = s
+        index.tree.dirs[pid].row_len = rlen + 1
+        index.run.row_chunk = c
+        index.run.row_off_end = o + 1
+        index.run.in_span = true
+        index.run.last_span = s
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn attach_folder_fast(mut index: Layout, file: Metadata, parent_frn: u64, name_start: u32, name_len: u16, alias: bool) -> bool {
+    if alias { return false }
+    if !flush_run(mut index) { return false }
+    let parent = directory_id(mut index, parent_frn)
+    let link = (file.attrs & REPARSE) != 0
+    let probe = (file.attrs & 0x00441000) == 0 && link
+    if probe { index.tree.dirs[parent].needs_probe = true }
+    if link { index.tree.dirs[parent].links += 1 } else { index.tree.dirs[parent].has_folders = true }
+    let flags = (if link { LINK } else { 0u8 }) | (if probe { PROBE } else { 0u8 })
+    let entry = Entry {
+        start: name_start, length: name_len, folder: true, flags, modified: file.modified,
+        key: 0, size: 0, allocated: 0
+    }
+    let slot_loc = layout_push_row(mut index.tree, parent, entry)
+    if link {
+        index.links += 1
+        if (flags & PROBE) != 0 {
+            index.probes.push(LinkProbe { frn: file.frn, parent, slot_loc })
+        }
+        return true
+    }
+    connect_folder(mut index, file.frn, parent, slot_loc)
+}
+
+@overflow(wrap)
+priv fn attach_name(mut index: Layout, file: Metadata, parent_frn: u64, name: [u16], alias: bool) -> bool {
+    if parent_frn == file.frn || parent_frn == 0 || parent_frn == std.u64.MAX { return false }
+    if (parent_frn & MFT_MASK) < 16 && parent_frn != index.root_frn { return false }
+    if !valid_layout_name(name) { return false }
+    let start = push_name(mut index.tree.names, name)
+    if (file.attrs & DIRECTORY) == 0 {
+        return attach_file_fast(mut index, file, parent_frn, start, name.len().to_u16(), alias)
+    }
+    attach_folder_fast(mut index, file, parent_frn, start, name.len().to_u16(), alias)
+}
+
+@overflow(wrap)
+priv fn connect_folder(mut index: Layout, frn: u64, parent: u64, slot_loc: u64) -> bool {
+    let id = directory_id(mut index, frn)
+    if index.tree.dirs[id].listed { return false }
+    // A brand-new directory with no children attached yet cannot be an ancestor of parent.
+    if index.tree.dirs[id].row_len != 0 {
+        let ancestor = parent
+        while ancestor != 0 && index.tree.dirs[ancestor].listed { ancestor = index.tree.dirs[ancestor].parent }
+        if ancestor == id { return false }
+    }
+    let rc = slot_loc >> 32
+    let ro = slot_loc & 0xffffffffu64
+    index.tree.rows.chunks[rc][ro].key = id
+    index.tree.dirs[id].parent = parent
+    index.tree.dirs[id].slot = slot_loc
+    index.tree.dirs[id].listed = true
+    let delta = index.tree.dirs[id].totals
+    delta.dirs += 1
+    layout_add(mut index.tree, id, delta)
+}
+
+// Materialise contiguous slices for any fragmented directories and convert
+// every child directory's slot from physical (chunk<<32)|off to 0-indexed slot.
+@overflow(wrap)
+priv fn finalize_layout_tree(mut tree: Tree) {
+    let ndirs = tree.dirs.len()
+    // Single-run parents: convert physical (chunk<<32)|off into 0-indexed slot.
+    for id in 1..ndirs {
+        let p = tree.dirs[id].parent
+        if tree.dirs[p].first_span == 0 {
+            let loc = tree.dirs[id].slot
+            tree.dirs[id].slot = (loc & 0xffffffffu64) - tree.dirs[p].row_off.to_u64()
+        }
+    }
+    // Fragmented parents: materialise one contiguous slice and assign 0-indexed child slots.
+    for id in 0..ndirs {
+        let fspan = tree.dirs[id].first_span
+        if fspan == 0 { continue }
+        let n = tree.dirs[id].row_len.to_u64()
+        let flat: Vec<Entry> = Vec.with_capacity(n)
+        let sp = fspan.to_u64()
+        while sp != 0 {
+            let span = tree.spans[sp]
+            let off = span.off.to_u64()
+            append_entries(mut flat, tree.rows.chunks[span.chunk.to_u64()].view_of()[off..off + span.len.to_u64()])
+            sp = span.next.to_u64()
+        }
+        let (rc, ro) = append_rows(mut tree.rows, flat.view_of())
+        tree.dirs[id].row_chunk = rc
+        tree.dirs[id].row_off = ro
+        tree.dirs[id].first_span = 0
+        tree.dirs[id].last_span = 0
+        let dst = tree.rows.chunks[rc.to_u64()].view_of()[ro.to_u64()..ro.to_u64() + n]
+        for i in 0..n {
+            let c = child_id(dst[i])
+            if c != 0 { tree.dirs[c].slot = i }
+        }
+    }
+}
+
+// Only the unnamed $DATA stream corresponds to EndOfFile/AllocationSize in
+// a directory query. Never add ADS, indexes, or other metadata to that row.
+@inline(always)
+priv fn unnamed_stream(name: [u16]) -> bool {
+    if name.len() == 0 { return true }
+    if name.len() != 7 { return false }
+    name[0] == 58 && name[1] == 58 && name[2] == 36 && name[3] == 68 && name[4] == 65 && name[5] == 84 && name[6] == 65
+}
+
+@overflow(wrap)
+priv fn layout_streams(data: [u16], mut file: Metadata) -> bool {
+    let offset = word32(data, 14).to_u64()
+    let dlen = data.len()
+    let found = false
+    while offset != 0 {
+        let at = offset >> 1
+        if offset < 40 || (offset & 7) != 0 || at + 24 > dlen { return false }
+        let version = word32(data, at)
+        let next = word32(data, at + 2).to_u64()
+        let flags = word32(data, at + 4)
+        let attr = word32(data, at + 18)
+        let length = word32(data, at + 22).to_u64()
+        let chars = length >> 1
+        if (version != 2 && version != 1) || (length & 1) != 0 || at + 24 + chars > dlen { return false }
+        if next != 0 && (next < 48 + length || (next & 7) != 0) { return false }
+        // V1 reserves the attribute-code slot: only an explicit ::$DATA
+        // identifier is unambiguous when the attribute type is missing.
+        let data_type = attr == 0x80 || (version == 1 && attr == 0 && length != 0)
+        if data_type && unnamed_stream(data[at + 24..at + 24 + chars]) {
+            if found { return false }
+            found = true
+            file.size = word64(data, at + 12)
+            if (flags & 12) == 0 { file.allocated = word64(data, at + 8) }
+            if file.size > 0x7fffffffffffffffu64 || file.allocated > 0x7fffffffffffffffu64 { return false }
+        }
+        if next == 0 { break }
+        offset += next
+    }
+    found || (file.attrs & REPARSE) != 0
+}
+
+@overflow(wrap)
+priv fn layout_record(mut index: Layout, data: [u16]) -> bool {
+    let dlen = data.len()
+    if dlen < 20 || word32(data, 0) != 1 { return false }
+    let frn = word64(data, 8)
+    let attrs = word32(data, 6)
+    // Omit NTFS's own reserved records, including the root's self-link.
+    if (frn & MFT_MASK) < 16 { return true }
+    if frn == std.u64.MAX || !first_id_eager(mut index.seen, frn) { return false }
+    // e.g. NTFS $Extend metadata can itself have record numbers >= 16.
+    // Do not interpret its journal or transaction files as user content.
+    let first = word32(data, 12).to_u64()
+    if first < 40 || (first & 7) != 0 || (first >> 1) + 12 > dlen { return false }
+    let owner = word64(data, (first >> 1) + 4)
+    if owner == 0 || owner == std.u64.MAX { return false }
+    let parent_id = owner & MFT_MASK
+    if (parent_id < 16 && parent_id != MFT_ROOT) || (!index.system.is_empty() && index.system.contains(owner)) {
+        if (attrs & DIRECTORY) != 0 { let _ = index.system.insert(frn) }
+        return true
+    }
+    let extra = word32(data, 16).to_u64()
+    let length = word32(data, 18).to_u64()
+    let file = Metadata { frn, attrs, modified: 0 }
+    if extra != 0 {
+        if extra < 40 || (extra & 7) != 0 || (length != 0 && length < 24) || extra + std.num.max(length, 24u64) > dlen * 2 { return false }
+        file.modified = word64(data, (extra >> 1) + 8)
+    }
+    if (attrs & DIRECTORY) == 0 && !layout_streams(data, mut file) { return false }
+    let offset = first
+    let linked = false
+    while offset != 0 {
+        let at = offset >> 1
+        if offset < 40 || (offset & 7) != 0 || at + 12 > dlen { return false }
+        let next = word32(data, at).to_u64()
+        let flags = word32(data, at + 2)
+        let bytes = word32(data, at + 8).to_u64()
+        let chars = bytes >> 1
+        if bytes == 0 || bytes > 510 || (bytes & 1) != 0 || at + 12 + chars > dlen { return false }
+        if next != 0 && (next < 24 + bytes || (next & 7) != 0) { return false }
+        // DOS-only aliases are not directory entries. PRIMARY|DOS is valid.
+        if (flags & 3) != 2 {
+            if !attach_name(mut index, file, word64(data, at + 4), data[at + 12..at + 12 + chars], linked) { return false }
+            linked = true
+        }
+        if next == 0 { break }
+        offset += next
+    }
+    linked
+}
+
+@overflow(wrap)
+priv fn layout_batch(mut index: Layout, data: [u16]) -> bool {
+    let dlen = data.len()
+    if dlen < 8 || (word32(data, 4) & 1) == 0 { return false }
+    let count = word32(data, 0).to_u64()
+    let offset = word32(data, 2).to_u64()
+    if count == 0 || count > dlen / 20 { return false }
+    let total_bytes = dlen * 2
+    for i in 0..count {
+        let at = offset >> 1
+        if offset < 16 || (offset & 7) != 0 || at + 20 > dlen { return false }
+        let next = word32(data, at + 2).to_u64()
+        if (i + 1 == count) != (next == 0) { return false }
+        let end = if next == 0 { total_bytes } else { offset + next }
+        if (end & 1) != 0 || end > total_bytes || end < offset + 40 { return false }
+        if !layout_record(mut index, data[at..end >> 1]) { return false }
+        offset = end
+    }
+    index.records += count
+    flush_run(mut index)
+}
+
+// ============================================================================
+// Parallel 4 MiB block decoder (v2):
+// Workers build final Entry + UTF-16 name chunks directly in parallel and
+// compress consecutive files sharing a parent into a single RunOp.
+// Main thread moves chunks zero-copy into RowPool/NamePool and applies RunOps.
+// ============================================================================
+
+priv const OP_FILES_RUN: u8 = 0
+priv const OP_FOLDER: u8 = 1
+priv const OP_SYS_SKIP: u8 = 2
+priv const OP_SYS_DIR: u8 = 3
+
+@derive(Copy)
+priv struct ShardOp {
+    kind: u8,
+    flags: u8,         // bit0: alias, bit1: needs_probe, bit2: link
+    row_start: u32,    // index into shard.rows
+    row_len: u32,      // count of contiguous entries (for OP_FILES_RUN) or 1
+    parent_frn: u64,
+    frn: u64,          // record FRN (for OP_FOLDER / OP_SYS_*)
+    size: u64,         // aggregated size for run
+    allocated: u64,    // aggregated allocation for run
+    duplicates: u32    // count of alias duplicates in run
+}
+
+priv struct DecodeShard {
+    rec_start: u64 = 0,
+    rec_end: u64 = 0,
+    byte_start: u64 = 0,
+    ops: Vec<ShardOp>,
+    rows: Vec<Entry>,
+    names: Vec<u16>,
+    valid: bool = true,
+    name_overflow: bool = false
+}
+
+priv fn new_decode_shard() -> DecodeShard {
+    DecodeShard {
+        ops: Vec.with_capacity(512),
+        rows: Vec.with_capacity(3072),
+        names: Vec.with_capacity(36864)
+    }
+}
+
+priv struct DecodedBatch {
+    count: u64 = 0,
+    valid: bool = true,
+    shards: Vec<DecodeShard>
+}
+
+priv fn new_decoded_batch(workers: u64) -> DecodedBatch {
+    let shards: Vec<DecodeShard> = Vec.with_capacity(workers)
+    for _i in 0..workers { shards.push(new_decode_shard()) }
+    DecodedBatch { shards }
+}
+
+@inline
+@overflow(wrap)
+priv fn flush_shard_run(mut ops: Vec<ShardOp>, mut run_owner: u64, mut run_start: u32, mut run_len: u32, mut run_size: u64, mut run_alloc: u64, mut run_dups: u32, mut run_probe: bool) {
+    if run_len == 0 { return }
+    ops.push(ShardOp {
+        kind: OP_FILES_RUN,
+        flags: if run_probe { 2u8 } else { 0u8 },
+        row_start: run_start,
+        row_len: run_len,
+        parent_frn: run_owner,
+        frn: 0,
+        size: run_size,
+        allocated: run_alloc,
+        duplicates: run_dups
+    })
+    run_owner = 0
+    run_start = 0
+    run_len = 0
+    run_size = 0
+    run_alloc = 0
+    run_dups = 0
+    run_probe = false
+}
+
+@overflow(wrap)
+priv fn decode_shard_range(data: [u16], root_frn: u64, mut shard: DecodeShard) {
+    let rec_n = shard.rec_end - shard.rec_start
+    shard.ops.clear()
+    shard.rows.clear()
+    shard.names.clear()
+    if shard.rows.items.len() == 0 { shard.rows.reserve(rec_n + 16) }
+    if shard.names.items.len() == 0 { shard.names.reserve(rec_n * 14) }
+    shard.valid = true
+    shard.name_overflow = false
+
+    let dlen = data.len()
+    let total_bytes = dlen * 2
+    let offset = shard.byte_start
+
+    let run_owner = 0u64
+    let run_start = 0u32
+    let run_len = 0u32
+    let run_size = 0u64
+    let run_alloc = 0u64
+    let run_dups = 0u32
+    let run_probe = false
+
+    for _i in shard.rec_start..shard.rec_end {
+        let at = offset >> 1
+        let next_rec = word32(data, at + 2).to_u64()
+        let end = if next_rec == 0 { total_bytes } else { offset + next_rec }
+        let rec = data[at..end >> 1]
+        offset = end
+
+        let rlen = rec.len()
+        if rlen < 20 || word32(rec, 0) != 1 { shard.valid = false; return }
+        let frn = word64(rec, 8)
+        let attrs = word32(rec, 6)
+        if (frn & MFT_MASK) < 16 { continue }
+        if frn == std.u64.MAX { shard.valid = false; return }
+        let first = word32(rec, 12).to_u64()
+        if first < 40 || (first & 7) != 0 || (first >> 1) + 12 > rlen { shard.valid = false; return }
+        let owner = word64(rec, (first >> 1) + 4)
+        if owner == 0 || owner == std.u64.MAX { shard.valid = false; return }
+        let parent_id = owner & MFT_MASK
+        if parent_id < 16 && parent_id != MFT_ROOT {
+            flush_shard_run(mut shard.ops, mut run_owner, mut run_start, mut run_len, mut run_size, mut run_alloc, mut run_dups, mut run_probe)
+            let is_dir = (attrs & DIRECTORY) != 0
+            shard.ops.push(ShardOp {
+                kind: if is_dir { OP_SYS_DIR } else { OP_SYS_SKIP },
+                flags: 0, row_start: 0, row_len: 0, parent_frn: owner, frn, size: 0, allocated: 0, duplicates: 0
+            })
+            continue
+        }
+        let extra = word32(rec, 16).to_u64()
+        let elen = word32(rec, 18).to_u64()
+        let file = Metadata { frn, attrs, modified: 0 }
+        if extra != 0 {
+            if extra < 40 || (extra & 7) != 0 || (elen != 0 && elen < 24) || extra + std.num.max(elen, 24u64) > rlen * 2 { shard.valid = false; return }
+            file.modified = word64(rec, (extra >> 1) + 8)
+        }
+        let folder = (attrs & DIRECTORY) != 0
+        if !folder && !layout_streams(rec, mut file) { shard.valid = false; return }
+
+        let link = (attrs & REPARSE) != 0
+        let noff = first
+        let linked = false
+        while noff != 0 {
+            let nat = noff >> 1
+            if noff < 40 || (noff & 7) != 0 || nat + 12 > rlen { shard.valid = false; return }
+            let nnext = word32(rec, nat).to_u64()
+            let nflags = word32(rec, nat + 2)
+            let bytes = word32(rec, nat + 8).to_u64()
+            let chars = bytes >> 1
+            if bytes == 0 || bytes > 510 || (bytes & 1) != 0 || nat + 12 + chars > rlen { shard.valid = false; return }
+            if nnext != 0 && (nnext < 24 + bytes || (nnext & 7) != 0) { shard.valid = false; return }
+            if (nflags & 3) != 2 {
+                let pfrn = word64(rec, nat + 4)
+                if pfrn == frn || pfrn == 0 || pfrn == std.u64.MAX { shard.valid = false; return }
+                if (pfrn & MFT_MASK) < 16 && pfrn != root_frn { shard.valid = false; return }
+                let nm = rec[nat + 12..nat + 12 + chars]
+                if !valid_layout_name(nm) { shard.valid = false; return }
+
+                let name_pos = shard.names.len()
+                if name_pos + chars > NAME_CHUNK { shard.name_overflow = true }
+                append_units(mut shard.names, nm)
+                let rel_start = name_pos.to_u32()
+
+                if !folder {
+                    let alias = linked
+                    let alloc = if alias { 0u64 } else { file.allocated }
+                    if run_owner != pfrn {
+                        flush_shard_run(mut shard.ops, mut run_owner, mut run_start, mut run_len, mut run_size, mut run_alloc, mut run_dups, mut run_probe)
+                        run_owner = pfrn
+                        run_start = shard.rows.len().to_u32()
+                    }
+                    if file.size > std.u64.MAX - run_size || alloc > std.u64.MAX - run_alloc { shard.valid = false; return }
+                    run_size += file.size
+                    run_alloc += alloc
+                    let probe = (attrs & 0x00441000) == 0 && !link && file.size >= 65536 && alloc == 0 && (attrs & 0xa00) == 0
+                    if probe { run_probe = true }
+                    let eflags = (if link { LINK } else { 0u8 }) | (if probe { PROBE } else { 0u8 })
+                    if alias && file.allocated != 0 {
+                        eflags = eflags | DUPLICATE
+                        run_dups += 1
+                    }
+                    shard.rows.push(Entry {
+                        start: rel_start, length: chars.to_u16(), folder: false, flags: eflags,
+                        modified: file.modified, key: if alias { 0u64 } else { frn },
+                        size: file.size, allocated: alloc
+                    })
+                    run_len += 1
+                } else {
+                    if linked { shard.valid = false; return }
+                    flush_shard_run(mut shard.ops, mut run_owner, mut run_start, mut run_len, mut run_size, mut run_alloc, mut run_dups, mut run_probe)
+                    let probe = (attrs & 0x00441000) == 0 && link
+                    let eflags = (if link { LINK } else { 0u8 }) | (if probe { PROBE } else { 0u8 })
+                    let ridx = shard.rows.len().to_u32()
+                    shard.rows.push(Entry {
+                        start: rel_start, length: chars.to_u16(), folder: true, flags: eflags,
+                        modified: file.modified, key: 0, size: 0, allocated: 0
+                    })
+                    let oflags = (if probe { 2u8 } else { 0u8 }) | (if link { 4u8 } else { 0u8 })
+                    shard.ops.push(ShardOp {
+                        kind: OP_FOLDER, flags: oflags, row_start: ridx, row_len: 1,
+                        parent_frn: pfrn, frn, size: 0, allocated: 0, duplicates: 0
+                    })
+                }
+                linked = true
+            }
+            if nnext == 0 { break }
+            noff += nnext
+        }
+        if !linked { shard.valid = false; return }
+    }
+    flush_shard_run(mut shard.ops, mut run_owner, mut run_start, mut run_len, mut run_size, mut run_alloc, mut run_dups, mut run_probe)
+}
+
+// Fast pass over record offsets to assign byte boundaries for N decode shards.
+@overflow(wrap)
+priv fn plan_shards(data: [u16], workers: u64, mut shards: [DecodeShard]) -> u64 {
+    let dlen = data.len()
+    if dlen < 8 || (word32(data, 4) & 1) == 0 { return 0 }
+    let count = word32(data, 0).to_u64()
+    let offset = word32(data, 2).to_u64()
+    if count == 0 || count > dlen / 20 { return 0 }
+    let total_bytes = dlen * 2
+    let base_chunk = count / workers
+    let extra = count % workers
+    let next_cut = 0u64
+    let cur_shard = 0u64
+    for i in 0..count {
+        if i == next_cut && cur_shard < workers {
+            let sz = base_chunk + (if cur_shard < extra { 1u64 } else { 0u64 })
+            shards[cur_shard].rec_start = i
+            shards[cur_shard].rec_end = i + sz
+            shards[cur_shard].byte_start = offset
+            next_cut = i + sz
+            cur_shard += 1
+        }
+        let at = offset >> 1
+        if offset < 16 || (offset & 7) != 0 || at + 20 > dlen { return 0 }
+        let next = word32(data, at + 2).to_u64()
+        if (i + 1 == count) != (next == 0) { return 0 }
+        let end = if next == 0 { total_bytes } else { offset + next }
+        if (end & 1) != 0 || end > total_bytes || end < offset + 40 { return 0 }
+        offset = end
+    }
+    count
+}
+
+// Attach a contiguous slice of entries already placed in RowPool chunk `rc` at `[ro..ro+rlen)`
+// to `parent`, extending its single run or appending a single RunSpan in O(1).
+@inline
+@overflow(wrap)
+priv fn attach_row_span(mut tree: Tree, parent: u64, rc: u32, ro: u32, rlen: u32) {
+    let prev = tree.dirs[parent].row_len
+    if prev == 0 {
+        tree.dirs[parent].row_chunk = rc
+        tree.dirs[parent].row_off = ro
+        tree.dirs[parent].row_len = rlen
+        return
+    }
+    let fspan = tree.dirs[parent].first_span
+    if fspan == 0 {
+        let prc = tree.dirs[parent].row_chunk
+        let pro = tree.dirs[parent].row_off
+        if prc == rc && pro + prev == ro {
+            tree.dirs[parent].row_len = prev + rlen
+            return
+        }
+        let s1 = tree.spans.len().to_u32()
+        let s2 = s1 + 1
+        tree.spans.push(RunSpan { next: s2, chunk: prc, off: pro, len: prev })
+        tree.spans.push(RunSpan { next: 0, chunk: rc, off: ro, len: rlen })
+        tree.dirs[parent].first_span = s1
+        tree.dirs[parent].last_span = s2
+        tree.dirs[parent].row_len = prev + rlen
+        return
+    }
+    let ls = tree.dirs[parent].last_span.to_u64()
+    let last = tree.spans[ls]
+    if last.chunk == rc && last.off + last.len == ro {
+        tree.spans[ls].len = last.len + rlen
+    } else {
+        let s = tree.spans.len().to_u32()
+        tree.spans.push(RunSpan { next: 0, chunk: rc, off: ro, len: rlen })
+        tree.spans[ls].next = s
+        tree.dirs[parent].last_span = s
+    }
+    tree.dirs[parent].row_len = prev + rlen
+}
+
+// Decode an entire 4 MiB block in parallel into `batch` without touching `index`.
+priv fn decode_block_parallel(data: [u16], root_frn: u64, mut batch: DecodedBatch) needs { std.tasks.Tasks } {
+    let workers = batch.shards.len()
+    let total_count = plan_shards(data, workers, mut batch.shards)
+    if total_count == 0 {
+        batch.count = 0
+        batch.valid = false
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut batch.shards, 1, |_: u64, mut chunk: [DecodeShard]| -> () {
+        for sh in mut chunk {
+            decode_shard_range(data, root_frn, mut sh)
+        }
+    })
+    let ok = for s in 0..workers {
+        if !batch.shards[s].valid { break false }
+    } else { true }
+    batch.count = total_count
+    batch.valid = ok
+}
+
+@overflow(wrap)
+priv fn apply_decoded_batch(mut index: Layout, mut batch: DecodedBatch) -> bool {
+    if !batch.valid { return false }
+    if !flush_run(mut index) { return false }
+    let nshards = batch.shards.len()
+    for s in 0..nshards {
+        let moved_rows = std.mem.take(mut batch.shards[s].rows)
+        let rc = index.tree.rows.chunks.len().to_u32()
+        index.tree.rows.chunks.push(move moved_rows)
+        let rc64 = rc.to_u64()
+        let nrows = index.tree.rows.chunks[rc64].len()
+
+        // Relocate relative name offsets into NamePool (zero-copy when chunk fits,
+        // or chunked copy when > NAME_CHUNK or small tail).
+        let snames = std.mem.take(mut batch.shards[s].names)
+        if !batch.shards[s].name_overflow && snames.len() >= 24576 && index.tree.names.chunks.len() < 65000 {
+            let ncid = index.tree.names.chunks.len().to_u32()
+            index.tree.names.chunks.push(move snames)
+            let ntag = ncid << 16
+            let dst = index.tree.rows.chunks[rc64].slice_mut(0, nrows)
+            for i in 0..nrows { dst[i].start += ntag }
+        } else if !snames.is_empty() {
+            let (bulk_ok, ntag) = append_names_block(mut index.tree.names, snames.view_of())
+            let dst = index.tree.rows.chunks[rc64].slice_mut(0, nrows)
+            if bulk_ok {
+                for i in 0..nrows { dst[i].start += ntag }
+            } else {
+                relocate_huge_names(mut index.tree.names, mut dst, snames.view_of(), 0)
+            }
+            // Return reusable buffer to shard so next block avoids page faults!
+            snames.clear()
+            batch.shards[s].names = move snames
+        }
+
+        let ops = batch.shards[s].ops.view_of()
+        for oi in 0..ops.len() {
+            let op = ops[oi]
+            if op.kind == OP_FILES_RUN {
+                let r0 = op.row_start.to_u64()
+                let rn = op.row_len.to_u64()
+                let is_sys_parent = !index.system.is_empty() && index.system.contains(op.parent_frn)
+                for k in r0..r0 + rn {
+                    let fk = index.tree.rows.chunks[rc64][k].key
+                    if fk != 0 && !first_id_eager(mut index.seen, fk) { return false }
+                }
+                if is_sys_parent { continue }
+                let parent = directory_id(mut index, op.parent_frn)
+                if op.size > std.u64.MAX - index.tree.dirs[parent].totals.size || op.allocated > std.u64.MAX - index.tree.dirs[parent].totals.allocated {
+                    return false
+                }
+                attach_row_span(mut index.tree, parent, rc, op.row_start, op.row_len)
+                if (op.flags & 2) != 0 { index.tree.dirs[parent].needs_probe = true }
+                index.tree.dirs[parent].totals.files += rn
+                index.tree.dirs[parent].totals.size += op.size
+                index.tree.dirs[parent].totals.allocated += op.allocated
+                index.duplicates += op.duplicates.to_u64()
+                let delta = Totals { size: op.size, allocated: op.allocated, files: rn }
+                if !layout_add(mut index.tree, parent, delta) { return false }
+            } else if op.kind == OP_FOLDER {
+                if !first_id_eager(mut index.seen, op.frn) { return false }
+                if !index.system.is_empty() && index.system.contains(op.parent_frn) {
+                    let _ = index.system.insert(op.frn)
+                    continue
+                }
+                let parent = directory_id(mut index, op.parent_frn)
+                attach_row_span(mut index.tree, parent, rc, op.row_start, 1)
+                let link = (op.flags & 4) != 0
+                let probe = (op.flags & 2) != 0
+                if probe { index.tree.dirs[parent].needs_probe = true }
+                if link {
+                    index.tree.dirs[parent].links += 1
+                    index.links += 1
+                    let slot_loc = (rc64 << 32) | op.row_start.to_u64()
+                    if probe { index.probes.push(LinkProbe { frn: op.frn, parent, slot_loc }) }
+                } else {
+                    index.tree.dirs[parent].has_folders = true
+                    let slot_loc = (rc64 << 32) | op.row_start.to_u64()
+                    if !connect_folder(mut index, op.frn, parent, slot_loc) { return false }
+                }
+            } else {
+                if !first_id_eager(mut index.seen, op.frn) { return false }
+                if op.kind == OP_SYS_DIR { let _ = index.system.insert(op.frn) }
+            }
+        }
+    }
+    index.records += batch.count
+    true
+}
+
+priv fn complete_layout(index: Layout) -> bool {
+    // No dangling parent, recycled identity, or partial scan presented as complete.
+    index.records > 0 && index.tree.dirs[0].row_len > 0 && index.tree.dirs[0].totals.dirs + 1 == index.tree.dirs.len()
+}
+
+// Reconstruct a full path while tree.dirs[id].slot still holds physical (chunk<<32)|off.
+priv fn layout_full_path(tree: Tree, root: Vec<u16>, id: u64, length: u64) -> Vec<u16> {
+    let path = Vec.filled<u16>(length, 0)
+    let end = length - 1
+    path[end] = 0
+    let at = id
+    while at != 0 {
+        let parent = tree.dirs[at].parent
+        let loc = tree.dirs[at].slot
+        let row = tree.rows.chunks[loc >> 32][loc & 0xffffffffu64]
+        let len = row.length.to_u64()
+        let _ = std.slice.copy_from(mut path[end - len..end], name_slice(tree.names, row.start, row.length))
+        end -= len
+        if parent != 0 { end -= 1; path[end] = 92 }
+        at = parent
+    }
+    let _ = std.slice.copy_from(mut path[0..end], root.view_of()[0..root.len() - 1])
+    path
+}
+
+// Some local cloud directories have a reparse tag AND physical children.
+// Delay probing until ancestry is known; never traverse an unverified link.
+priv fn reconnect_cloud(mut index: Layout, letter: str) -> bool needs { Win } {
+    let base = std.utf16.utf8_to_utf16("\\\\?\\$letter:\\")
+    base.push(0)
+    let candidates = std.mem.take(mut index.probes)
+    while !candidates.is_empty() {
+        let pending: Vec<LinkProbe> = []
+        let progress = false
+        for probe in candidates {
+            if !frn_contains(index.by_frn, probe.frn) { continue }
+            let parent = probe.parent
+            let loc = probe.slot_loc
+            let row = index.tree.rows.chunks[loc >> 32][loc & 0xffffffffu64]
+            let at = parent
+            let length = base.len()
+            while at != 0 && index.tree.dirs[at].listed {
+                let p = index.tree.dirs[at].parent
+                let aloc = index.tree.dirs[at].slot
+                length += index.tree.rows.chunks[aloc >> 32][aloc & 0xffffffffu64].length.to_u64()
+                if p != 0 { length += 1 }
+                if length > 32767 { return false }
+                at = p
+            }
+            if at != 0 { pending.push(probe); continue }
+            let prefix = layout_full_path(index.tree, base, parent, length)
+            let path = child_path_slice(prefix.view_of(), name_slice(index.tree.names, row.start, row.length))
+            if path.len() > 32767 || !local_cloud(path) { return false }
+            if !connect_folder(mut index, probe.frn, parent, loc) { return false }
+            index.tree.rows.chunks[loc >> 32][loc & 0xffffffffu64].flags = 0
+            index.tree.dirs[parent].links -= 1
+            index.links -= 1
+            index.cloud += 1
+            progress = true
+        }
+        if !progress { break }
+        candidates = move pending
+    }
+    complete_layout(index)
+}
+
+priv fn layout_progress(mut stats: Progress, index: Layout, started: u64) {
+    let totals = index.tree.dirs[0].totals
+    stats.files = totals.files
+    stats.dirs = totals.dirs + 1
+    stats.bytes = totals.size
+    stats.allocated = totals.allocated
+    stats.duplicates = index.duplicates
+    stats.links = index.links
+    stats.cloud = index.cloud
+    stats.layoutRecords = index.records
+    stats.ms = (std.perf.now_ns() - started) / 1000000
+}
+
+// One cursor, two reusable buffers. Never issue competing requests on the
+// cursor. Only the merger touches the tree; prefetch owns the spare buffer.
+priv fn read_more(h: u64, mut buffer: Vec<u16>) -> (u32,u32) needs { Win, LayoutApi } {
+    let bytes = 0u32
+    let code = next_layout(h, false, mut buffer, mut bytes)
+    (code, bytes)
+}
+
+// 3-stage pipeline step:
+//   Stage 1 (fork): prefetch next 4 MiB block into `spare`
+//   Stage 2 (fork): plan + parallel-decode current `buffer` into `next_batch`
+//   Stage 3 (main): apply already-decoded `cur_batch` into `index` (when has_cur)
+// Uses only two 4 MiB I/O buffers while overlapping all three stages!
+priv fn pipeline_step(
+    h: u64,
+    mut buffer: Vec<u16>,
+    mut spare: Vec<u16>,
+    has_decode: bool,
+    units: u64,
+    has_apply: bool,
+    mut cur_batch: DecodedBatch,
+    mut next_batch: DecodedBatch,
+    mut index: Layout,
+    do_read: bool
+) -> (bool, u32, u32, u64) needs { Win, LayoutApi, std.tasks.Tasks } {
+    let io_stage = std.sync.Mutex.new(std.mem.take(mut spare))
+    let dec_stage = std.sync.Mutex.new(std.mem.replace(mut next_batch, DecodedBatch { shards: [] }))
+    let data = buffer.view_of()[0..units]
+    let root_frn = index.root_frn
+    let result = scope {
+        let read_task = fork {
+            if do_read {
+                io_stage.with { mut dst => read_more(h, mut dst) }
+            } else { (38u32, 0u32) }
+        }
+        let dec_task = fork {
+            if has_decode {
+                dec_stage.with { mut b => decode_block_parallel(data, root_frn, mut b) }
+            }
+        }
+        let valid = if has_apply {
+            apply_decoded_batch(mut index, mut cur_batch)
+        } else { true }
+        std.tasks.Task.join_ok(move dec_task)
+        let merged = std.perf.now_ns()
+        let (code, bytes) = std.tasks.Task.join_ok(move read_task)
+        (valid, code, bytes, merged)
+    }
+    spare = std.sync.Mutex.into_inner(move io_stage)
+    next_batch = std.sync.Mutex.into_inner(move dec_stage)
+    if do_read { std.mem.swap(mut buffer, mut spare) }
+    result
+}
+
+priv fn overlap_block_2stage(
+    h: u64, mut buffer: Vec<u16>, mut spare: Vec<u16>, units: u64, mut index: Layout
+) -> (bool, u32, u32, u64) needs { Win, LayoutApi, std.tasks.Tasks } {
+    let stage = std.sync.Mutex.new(std.mem.take(mut spare))
+    let result = scope {
+        let read = fork { stage.with { mut dst => read_more(h, mut dst) } }
+        let valid = layout_batch(mut index, buffer.view_of()[0..units])
+        let merged = std.perf.now_ns()
+        let (code, bytes) = std.tasks.Task.join_ok(move read)
+        (valid, code, bytes, merged)
+    }
+    spare = std.sync.Mutex.into_inner(move stage)
+    std.mem.swap(mut buffer, mut spare)
+    result
+}
+
+// The temporary graph is owned here so it is released BEFORE retrying the
+// directory walker. Never publish a final snapshot after a partial failure.
+priv fn try_layout(letter: str, mut watch: Watch, started: u64, mut attempt: LayoutAttempt, allow_overlap: bool) -> Tree
+    needs { Win, LayoutApi, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let root = 0u64
+    attempt.stage = "open"
+    let h = open_layout(letter, mut root, mut attempt.error)
+    if h == 0 { return empty_tree() }
+    attempt.stage = "query"
+    defer { let _ = Win.close(h) }
+    let index = layout_new(root)
+    let avail = std.tasks.Tasks.width()
+    let overlap = allow_overlap && avail > 1
+    let use_3stage = overlap && avail >= 4
+    let decode_workers = if use_3stage { std.num.clamp(avail - 2, 2u64, 6u64) } else { 1u64 }
+    let width = if use_3stage { std.num.min(avail, decode_workers + 2) } else if overlap { 2u64 } else { 1u64 }
+    let stats = Progress { volumeId: watch.volume_id.clone(), mode: "layout", event: "progress", workers: width, ntfs: true, preview: [], issues: [] }
+    stats.timing.parallel = width
+    stats.timing.fixed = true
+    let buffer = Vec.filled<u16>(2097152, 0)
+    let spare: Vec<u16> = if overlap { Vec.filled<u16>(2097152, 0) } else { [] }
+    let last = 0u64
+    let returned = 0u32
+    let code = next_layout(h, true, mut buffer, mut returned)
+    stats.timing.readUs = (std.perf.now_ns() - started) / 1000
+
+    if use_3stage {
+        let cur_batch = new_decoded_batch(decode_workers)
+        let next_batch = new_decoded_batch(decode_workers)
+        let has_apply = false
+        while code != 38 || has_apply {
+            let has_decode = code != 38
+            let units = 0u64
+            if has_decode {
+                if code != 0 { attempt.error = code; return empty_tree() }
+                units = returned.to_u64() / 2
+                if returned % 2 != 0 || units < 8 || units > buffer.len() { attempt.error = 13; return empty_tree() }
+            }
+            let before = std.perf.now_ns()
+            let (valid, status, bytes, merged) = pipeline_step(
+                h, mut buffer, mut spare, has_decode, units,
+                has_apply, mut cur_batch, mut next_batch, mut index, has_decode
+            )
+            if !valid { attempt.stage = "record"; attempt.error = 13; return empty_tree() }
+            if has_apply {
+                attempt.records = index.records
+                stats.timing.rounds += 1
+            }
+            std.mem.swap(mut cur_batch, mut next_batch)
+            has_apply = has_decode
+            if has_decode {
+                code = status
+                returned = bytes
+            }
+            stats.timing.mergeUs += (merged - before) / 1000
+            let joined = std.perf.now_ns()
+            stats.timing.readUs += (joined - merged) / 1000
+            let ms = (joined - started) / 1000000
+            if !watch.one_shot && stats.timing.rounds > 0 && (stats.timing.rounds == 1 || ms >= last + 220 || (!has_apply && code == 38)) {
+                read_watch(mut watch)?
+                layout_progress(mut stats, index, started)
+                stats.preview = preview(index.tree, watch.ids)
+                send(stats)?
+                stats.preview.clear()
+                stats.timing.previewUs += (std.perf.now_ns() - joined) / 1000
+                last = ms
+            }
+        }
+    } else {
+        while code != 38 {
+            if code != 0 { attempt.error = code; return empty_tree() }
+            let units = returned.to_u64() / 2
+            if returned % 2 != 0 || units < 8 || units > buffer.len() { attempt.error = 13; return empty_tree() }
+            let before = std.perf.now_ns()
+            let (valid, status, bytes, merged) = if overlap {
+                overlap_block_2stage(h, mut buffer, mut spare, units, mut index)
+            } else {
+                let ok = layout_batch(mut index, buffer.view_of()[0..units])
+                let finished = std.perf.now_ns()
+                let (err, size) = read_more(h, mut buffer)
+                (ok, err, size, finished)
+            }
+            if !valid { attempt.stage = "record"; attempt.error = 13; return empty_tree() }
+            attempt.records = index.records
+            code = status
+            returned = bytes
+            stats.timing.rounds += 1
+            stats.timing.mergeUs += (merged - before) / 1000
+            let joined = std.perf.now_ns()
+            stats.timing.readUs += (joined - merged) / 1000
+            let ms = (joined - started) / 1000000
+            if !watch.one_shot && (stats.timing.rounds == 1 || ms >= last + 220 || code == 38) {
+                read_watch(mut watch)?
+                layout_progress(mut stats, index, started)
+                stats.preview = preview(index.tree, watch.ids)
+                send(stats)?
+                stats.preview.clear()
+                stats.timing.previewUs += (std.perf.now_ns() - joined) / 1000
+                last = ms
+            }
+        }
+    }
+    let final_merge = std.perf.now_ns()
+    if !complete_layout(index) && !reconnect_cloud(mut index, letter) {
+        attempt.stage = "tree"
+        attempt.error = 13
+        return empty_tree()
+    }
+    finalize_layout_tree(mut index.tree)
+    stats.timing.mergeUs += (std.perf.now_ns() - final_merge) / 1000
+    layout_progress(mut stats, index, started)
+    stats.event = "ready"
+    watch.result = .Some(move stats)
+    move index.tree
+}

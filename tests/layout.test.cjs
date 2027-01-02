@@ -28,9 +28,16 @@ test('empty folders, singletons and IEC units', () => {
 
 test('reserve, listed bytes and residual are independent; overage is not hidden', () => {
   const {account} = require('../dist/ui/layout.js');
-  const drive = {total:1000,free:100};
-  const info = {spaceInfo:true,reserved:90,pool:10,allocated:700};
+  const drive = {total:1000,free:100,spaceScope:'volume',spaceInfo:true,reserved:90,pool:10};
+  const info = {allocated:700};
   assert.equal(account(drive,info).delta,100);
-  assert.equal(account(drive,{...info,spaceInfo:false}).delta,200);
+  assert.equal(account({...drive,spaceScope:'reported',spaceInfo:false},info).delta,200);
   assert.equal(account(drive,{...info,allocated:950}).delta,-150);
+});
+
+test('refresh with only caller capacity does not reuse physical reserves or compare allocations', () => {
+  const {account} = require('../dist/ui/layout.js');
+  const scan = {spaceInfo:true,reserved:90,pool:10,allocated:700};
+  const quota = {total:100,free:40,spaceScope:'caller',spaceInfo:false};
+  assert.deepEqual(account(quota,scan), {used:60,reserved:0,pool:0,files:700,delta:undefined});
 });
